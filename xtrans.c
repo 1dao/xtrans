@@ -273,10 +273,24 @@ int is_bing_translation_failed(const char* result) {
 char* translate_hybrid_with_engine(const char* text, const char* source_lang, const char* target_lang, int verbose, const char** engine_used, const char* proxy) {
     *engine_used = "Bing";  // Default to Bing Long
 
-    char utf8_buf[512] = { 0 };
-    int utf8_len = httpc_any_to_utf8(text, utf8_buf, sizeof(utf8_buf));
+    size_t input_len = strlen(text);
+    if (input_len > (((size_t)-1) - 1) / 3) {
+        fprintf(stderr, "Input text is too large\n");
+        return NULL;
+    }
+
+    size_t utf8_buf_len = input_len * 3 + 1;
+    char* utf8_buf = (char*)malloc(utf8_buf_len);
+    if (!utf8_buf) {
+        fprintf(stderr, "Failed to allocate memory for UTF-8 input\n");
+        return NULL;
+    }
+    utf8_buf[0] = '\0';
+
+    int utf8_len = httpc_any_to_utf8(text, utf8_buf, utf8_buf_len);
     if (utf8_len < 0) {
-        fprintf(stderr, "Encode inpute failed\n");
+        fprintf(stderr, "Encode input failed\n");
+        free(utf8_buf);
         return NULL;
     }
 
@@ -288,6 +302,7 @@ char* translate_hybrid_with_engine(const char* text, const char* source_lang, co
     char* bing_result = malloc(1024);
     if (!bing_result) {
         fprintf(stderr, "Failed to allocate memory for Bing result\n");
+        free(utf8_buf);
         return NULL;
     }
 
@@ -353,6 +368,7 @@ char* translate_hybrid_with_engine(const char* text, const char* source_lang, co
             }
         }
     }
+    free(utf8_buf);
     return result;
 }
 
