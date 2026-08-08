@@ -191,6 +191,7 @@ static int bing_translate(const char* host, const char* ig, const char* iid,
         return 0;
     }
 
+    // Callers chunk the input first, so the encoded body fits a fixed buffer.
     char post_data[4096];
     snprintf(post_data, sizeof(post_data),
              "&text=%s&fromLang=%s&to=%s&token=%s&key=%s",
@@ -205,7 +206,10 @@ static int bing_translate(const char* host, const char* ig, const char* iid,
         printf("[TRANSLATE] Data: %.100s%s\n", post_data, strlen(post_data) > 100 ? "..." : "");
     }
 
-    char* content = malloc(4096);
+    // Response holds HTTP headers plus Bing's verbose JSON, which overflows the
+    // old 4096 cap even for a single chunk.
+    #define BING_CONTENT_CAP 32768
+    char* content = malloc(BING_CONTENT_CAP);
     if (!content) {
         if (verbose) printf("[ERROR] Failed to allocate memory\n");
         return 0;
@@ -240,7 +244,7 @@ static int bing_translate(const char* host, const char* ig, const char* iid,
 
     int ret = 0;
     size_t content_size = 0;
-    httpc_err_t err = httpc_client_request(client, content, 4096, &content_size);
+    httpc_err_t err = httpc_client_request(client, content, BING_CONTENT_CAP, &content_size);
 
     if (err == HTTPC_SUCCESS) {
         content[content_size] = '\0';
@@ -292,6 +296,33 @@ static int bing_translate(const char* host, const char* ig, const char* iid,
     return ret;
 }
 
+// Cached auth parameters. They depend only on the Bing host, not on the text or
+// the language pair, so chunked input can reuse one setup for every chunk instead
+// of refetching the (1MB) translator page each time. Valid for one process run;
+// the proxy does not change within a run.
+static char s_ig[256];
+static char s_iid[256];
+static char s_key[256];
+static char s_token[1024];
+static int s_auth_ready = 0;
+
+// Ensure auth parameters are available. Pass force=1 to refetch an expired set.
+static int bing_auth_ensure(int force, int verbose, const char* proxy) {
+    if (s_auth_ready && !force) return 1;
+
+    s_auth_ready = 0;
+    // Try www.bing.com first (like Python), fall back to cn.bing.com.
+    if (!bing_setup("www.bing.com", s_ig, s_iid, s_key, s_token, verbose, proxy)) {
+        if (verbose) printf("[ERROR] Setup failed, trying cn.bing.com\n");
+        if (!bing_setup("cn.bing.com", s_ig, s_iid, s_key, s_token, verbose, proxy)) {
+            if (verbose) printf("[ERROR] Both hosts failed\n");
+            return 0;
+        }
+    }
+    s_auth_ready = 1;
+    return 1;
+}
+
 // Main translation function - matching Python translator.translate()
 int translate_bing_long(const char* text, const char* source_lang, const char* target_lang,
                        char* result, size_t result_len, int verbose, const char* proxy) {
@@ -299,7 +330,8 @@ int translate_bing_long(const char* text, const char* source_lang, const char* t
         return 0;
     }
 
-    // Convert text to UTF-8
+    // Convert text to UTF-8. Callers chunk the input first, so a fixed buffer is
+    // enough here (see engine_chunk_bytes in xtrans.c).
     char utf8_buf[2048] = { 0 };
     int utf8_len = httpc_any_to_utf8(text, utf8_buf, sizeof(utf8_buf));
     if (utf8_len < 0) {
@@ -311,20 +343,10 @@ int translate_bing_long(const char* text, const char* source_lang, const char* t
         printf("[TRANSLATE] '%s' (%s → %s)\n", utf8_buf, source_lang, target_lang);
     }
 
-    // Storage for auth parameters
-    char ig[256] = {0};
-    char iid[256] = {0};
-    char key[256] = {0};
-    char token[1024] = {0};
-
-    // Step 1: Try www.bing.com first (like Python)
-    if (!bing_setup("www.bing.com", ig, iid, key, token, verbose, proxy)) {
-        if (verbose) printf("[ERROR] Setup failed, trying cn.bing.com\n");
-        // Fallback to cn.bing.com
-        if (!bing_setup("cn.bing.com", ig, iid, key, token, verbose, proxy)) {
-            if (verbose) printf("[ERROR] Both hosts failed\n");
-            return 0;
-        }
+    // Step 1: Get auth parameters, reusing the cached set when there is one.
+    int used_cache = s_auth_ready;
+    if (!bing_auth_ensure(0, verbose, proxy)) {
+        return 0;
     }
 
     // Step 2: Normalize languages
@@ -333,6 +355,18 @@ int translate_bing_long(const char* text, const char* source_lang, const char* t
     normalize_lang(target_lang, to_lang);
 
     // Step 3-4: Execute translation using www.bing.com first, maybe redirect to cn.bing.com in httpc_client_request
-    return bing_translate("www.bing.com", ig, iid, key, token,
+    int ret = bing_translate("www.bing.com", s_ig, s_iid, s_key, s_token,
                        utf8_buf, from_lang, to_lang, result, result_len, verbose, proxy);
+
+    // A cached token may have expired; refresh once and retry. Freshly fetched
+    // auth is not retried - that failure is real (unsupported pair, network).
+    if (!ret && used_cache) {
+        if (verbose) printf("[DEBUG] Translate failed on cached auth, refreshing\n");
+        if (!bing_auth_ensure(1, verbose, proxy)) {
+            return 0;
+        }
+        ret = bing_translate("www.bing.com", s_ig, s_iid, s_key, s_token,
+                       utf8_buf, from_lang, to_lang, result, result_len, verbose, proxy);
+    }
+    return ret;
 }

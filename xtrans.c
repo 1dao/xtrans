@@ -7,6 +7,18 @@
 #include "xtrans_bing.h"
 #include "xtrans_google.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#include <sys/select.h>
+#endif
+
+// Output buffer size for Bing engines. Input is chunked before it gets here, but
+// one chunk can still expand past the old 1024-byte cap, and bing_translate
+// silently drops any result that does not fit in result_len.
+#define XTRANS_RESULT_MAX 8192
+
 // Language codes mapping
 typedef struct {
     const char* code;
@@ -43,7 +55,8 @@ static const lang_info_t LANGUAGE_NAMES[] = {
 
 // MyMemory translation function
 char* translate_mymemory(const char* text, const char* source, const char* target, int verbose, const char* proxy) {
-    // Convert text to UTF-8
+    // Convert text to UTF-8. Callers chunk the input first, so a fixed buffer is
+    // enough here (see engine_chunk_bytes).
     char utf8_buf[2048] = { 0 };
     int utf8_len = httpc_any_to_utf8(text, utf8_buf, sizeof(utf8_buf));
     if (utf8_len < 0) {
@@ -298,76 +311,46 @@ char* translate_hybrid_with_engine(const char* text, const char* source_lang, co
         printf("Trying Bing translation first (text length: %zu)\n", strlen(text));
     }
 
-    // Always try Bing first, then evaluate the result
-    char* bing_result = malloc(1024);
-    if (!bing_result) {
-        fprintf(stderr, "Failed to allocate memory for Bing result\n");
-        free(utf8_buf);
-        return NULL;
-    }
-
     char* result = NULL;
 
-    int bing_status = translate_bing(utf8_buf, source_lang, target_lang, bing_result, 1024, verbose, proxy);
-    if (bing_status > 0) {
-        if (verbose) {
-            printf("[DEBUG] Bing request successful, result: '%s'\n", bing_result);
-        }
-
-        // Evaluate Bing result quality
-        if (is_bing_translation_failed(bing_result)) {
-            if (verbose) {
-                printf("[DEBUG] Bing result indicates failed translation, falling back to MyMemory\n");
-            }
-            free(bing_result);
-            char* fallback_result = malloc(1024);
-            if (fallback_result) {
-                if (translate_bing_long(utf8_buf, source_lang, target_lang, fallback_result, 1024, verbose, proxy) > 0) {
-                    *engine_used = "Bing Long";
-                    result = fallback_result;
-                } else {
-                    free(fallback_result);
-                    result = NULL;
-                }
-            }
-        } else {
-            if (verbose) {
-                printf("[DEBUG] Bing translation is valid, using Bing result\n");
-            }
+    // 1) Try the Bing dictionary for short phrases.
+    char* bing_result = malloc(XTRANS_RESULT_MAX);
+    if (bing_result) {
+        int bing_status = translate_bing(utf8_buf, source_lang, target_lang, bing_result, XTRANS_RESULT_MAX, verbose, proxy);
+        if (bing_status > 0 && !is_bing_translation_failed(bing_result)) {
+            if (verbose) printf("[DEBUG] Bing dictionary result is valid\n");
             *engine_used = "Bing";
             result = bing_result;
+        } else {
+            free(bing_result);
         }
-    } else if (bing_status == -1) {
-        if (verbose) {
-            printf("[DEBUG] Bing doesn't support %s->%s, using MyMemory\n", source_lang, target_lang);
-        }
-        free(bing_result);
-        char* fallback_result = malloc(1024);
-        if (fallback_result) {
-            if (translate_bing_long(utf8_buf, source_lang, target_lang, fallback_result, 1024, verbose, proxy) > 0) {
+    }
+
+    // 2) Fall back to the Bing full-text translator (www.bing.com).
+    if (!result) {
+        if (verbose) printf("[DEBUG] Falling back to Bing Long\n");
+        char* long_result = malloc(XTRANS_RESULT_MAX);
+        if (long_result) {
+            if (translate_bing_long(utf8_buf, source_lang, target_lang, long_result, XTRANS_RESULT_MAX, verbose, proxy) > 0) {
                 *engine_used = "Bing Long";
-                result = fallback_result;
+                result = long_result;
             } else {
-                free(fallback_result);
-                result = NULL;
-            }
-        }
-    } else {
-        if (verbose) {
-            printf("[DEBUG] Bing request failed, falling back to Bing Long\n");
-        }
-        free(bing_result);
-        char* fallback_result = malloc(1024);
-        if (fallback_result) {
-            if (translate_bing_long(utf8_buf, source_lang, target_lang, fallback_result, 1024, verbose, proxy) > 0) {
-                *engine_used = "Bing Long";
-                result = fallback_result;
-            } else {
-                free(fallback_result);
-                result = NULL;
+                free(long_result);
             }
         }
     }
+
+    // 3) Last resort: MyMemory. Reachable where www.bing.com is blocked
+    //    (e.g. mainland China without a proxy), so long text still translates.
+    if (!result) {
+        if (verbose) printf("[DEBUG] Falling back to MyMemory\n");
+        char* mm = translate_mymemory(utf8_buf, source_lang, target_lang, verbose, proxy);
+        if (mm) {
+            *engine_used = "MyMemory";
+            result = mm;
+        }
+    }
+
     free(utf8_buf);
     return result;
 }
@@ -414,6 +397,245 @@ void print_usage(const char* program_name) {
     printf("\n");
 }
 
+// ---------------------------------------------------------------------------
+// Interactive input + output formatting helpers
+// ---------------------------------------------------------------------------
+
+// Append n bytes to a growable string buffer; returns 1 on success.
+static int sb_append(char** buf, size_t* len, size_t* cap, const char* src, size_t n) {
+    if (*len + n + 1 > *cap) {
+        size_t nc = *cap ? *cap : 256;
+        while (nc < *len + n + 1) {
+            if (nc > ((size_t)-1) / 2) { nc = *len + n + 1; break; }
+            nc *= 2;
+        }
+        char* p = (char*)realloc(*buf, nc);
+        if (!p) return 0;
+        *buf = p;
+        *cap = nc;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+    (*buf)[*len] = '\0';
+    return 1;
+}
+
+// Read one logical line (newline stripped) from stdin, appending into buf.
+// Returns 1 if any data was read, 0 on EOF before reading anything.
+static int read_line_append(char** buf, size_t* len, size_t* cap) {
+    char chunk[4096];
+    int got = 0;
+    for (;;) {
+        if (!fgets(chunk, sizeof(chunk), stdin)) {
+            return got;
+        }
+        got = 1;
+        size_t cl = strlen(chunk);
+        int has_nl = (cl > 0 && chunk[cl - 1] == '\n');
+        if (has_nl) {
+            cl--;
+            if (cl > 0 && chunk[cl - 1] == '\r') cl--;
+        }
+        if (!sb_append(buf, len, cap, chunk, cl)) return got;
+        if (has_nl) break;
+    }
+    return 1;
+}
+
+// Is stdin an interactive console (where we can peek for pasted input)?
+static int stdin_is_console(void) {
+#ifdef _WIN32
+    DWORD mode;
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    return h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode);
+#else
+    return isatty(STDIN_FILENO);
+#endif
+}
+
+// Return 1 if more input is already queued (i.e. a multi-line paste is in
+// progress) within wait_ms milliseconds, 0 otherwise. A paste delivers all of
+// its lines to the input buffer at once, so right after reading one line the
+// remaining lines are already waiting; manual typing leaves nothing queued.
+static int input_pending(unsigned wait_ms) {
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD start = GetTickCount();
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    for (;;) {
+        DWORD elapsed = GetTickCount() - start;
+        if (elapsed >= wait_ms) return 0;
+
+        // The console input handle is signaled while its buffer is non-empty,
+        // so block in the kernel rather than polling for the remaining budget.
+        if (WaitForSingleObject(h, wait_ms - elapsed) != WAIT_OBJECT_0) return 0;
+
+        INPUT_RECORD recs[64];
+        DWORD got = 0;
+        if (!PeekConsoleInputW(h, recs, 64, &got)) return 0;
+        if (got == 0) continue;
+
+        for (DWORD i = 0; i < got; i++) {
+            if (recs[i].EventType == KEY_EVENT &&
+                recs[i].Event.KeyEvent.bKeyDown &&
+                (recs[i].Event.KeyEvent.uChar.UnicodeChar != 0 ||
+                 recs[i].Event.KeyEvent.wVirtualKeyCode == VK_RETURN)) {
+                return 1;  // a real keystroke, left in the buffer for the reader
+            }
+        }
+
+        // Only mouse / resize / focus events. Drain exactly the records we just
+        // peeked - leaving them would keep the handle signaled and turn the wait
+        // above into a busy loop. Records arriving later sit past this range, so
+        // an incoming keystroke cannot be swallowed here.
+        DWORD dropped = 0;
+        if (!ReadConsoleInputW(h, recs, got, &dropped) || dropped == 0) return 0;
+    }
+#else
+    fd_set set;
+    struct timeval tv;
+    FD_ZERO(&set);
+    FD_SET(STDIN_FILENO, &set);
+    tv.tv_sec = wait_ms / 1000;
+    tv.tv_usec = (wait_ms % 1000) * 1000;
+    return select(STDIN_FILENO + 1, &set, NULL, NULL, &tv) > 0;
+#endif
+}
+
+// Convert the backslash escapes the response parsers leave behind (newline, tab,
+// carriage return, quote, slash, backslash) in place. \uXXXX is already decoded
+// upstream by httpc_decode_unicode. The result is never longer than the input,
+// so the in-place rewrite is safe.
+static void unescape_inplace(char* s) {
+    char* r = s;
+    char* w = s;
+    while (*r) {
+        if (*r != '\\' || r[1] == '\0') {
+            *w++ = *r++;
+            continue;
+        }
+        switch (r[1]) {
+            case 'n': *w++ = '\n'; r += 2; break;
+            case 't': *w++ = '\t'; r += 2; break;
+            case 'r': *w++ = '\r'; r += 2; break;
+            case '"': *w++ = '"';  r += 2; break;
+            case '/': *w++ = '/';  r += 2; break;
+            case '\\': *w++ = '\\'; r += 2; break;
+            default:
+                *w++ = *r++;  // unknown escape: keep backslash, copy next normally
+                break;
+        }
+    }
+    *w = '\0';
+}
+
+// Decode one UTF-8 code point at s; returns bytes consumed, stores it in *cp.
+static int utf8_next(const char* s, unsigned* cp) {
+    unsigned char c = (unsigned char)s[0];
+    if (c < 0x80) { *cp = c; return 1; }
+    if ((c & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+        *cp = ((unsigned)(c & 0x1F) << 6) | (unsigned)(s[1] & 0x3F);
+        return 2;
+    }
+    if ((c & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        *cp = ((unsigned)(c & 0x0F) << 12) | ((unsigned)(s[1] & 0x3F) << 6) |
+              (unsigned)(s[2] & 0x3F);
+        return 3;
+    }
+    if ((c & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 &&
+        (s[3] & 0xC0) == 0x80) {
+        *cp = ((unsigned)(c & 0x07) << 18) | ((unsigned)(s[1] & 0x3F) << 12) |
+              ((unsigned)(s[2] & 0x3F) << 6) | (unsigned)(s[3] & 0x3F);
+        return 4;
+    }
+    *cp = c;  // invalid byte, pass through
+    return 1;
+}
+
+// Safe per-request chunk size (bytes) for each engine's upstream limit.
+static size_t engine_chunk_bytes(const char* engine) {
+    if (!engine) return 400;
+    if (strcmp(engine, "mymemory") == 0) return 400;   // MyMemory ~500 char cap
+    if (strcmp(engine, "google") == 0) return 1200;
+    // Bing silently returns a partial translation for long input (measured: an
+    // 800-byte block came back translated only through its first ~530 bytes),
+    // so stay well under that.
+    if (strcmp(engine, "bing") == 0) return 400;
+    return 400;                                         // hybrid: small enough to fall back to MyMemory
+}
+
+// Targets that don't use spaces between words (no separator when stitching).
+static int is_cjk_lang(const char* lang) {
+    if (!lang) return 0;
+    return strncmp(lang, "zh", 2) == 0 || strcmp(lang, "ja") == 0 ||
+           strcmp(lang, "ko") == 0 || strcmp(lang, "yue") == 0;
+}
+
+// Return the end of the next chunk starting at `start`: at most max_bytes,
+// preferring to break right after sentence punctuation, then after whitespace,
+// never splitting a UTF-8 code point. Always advances by at least one code point.
+static const char* next_chunk_end(const char* start, size_t max_bytes) {
+    const char* p = start;
+    const char* last_sentence = NULL;  // just after sentence-ending punctuation
+    const char* last_space = NULL;     // just after a space / newline
+    size_t bytes = 0;
+
+    while (*p) {
+        unsigned cp;
+        int n = utf8_next(p, &cp);
+        if (bytes + (size_t)n > max_bytes && bytes > 0) {
+            if (last_sentence) return last_sentence;
+            if (last_space) return last_space;
+            return p;  // hard break on a code-point boundary
+        }
+        p += n;
+        bytes += (size_t)n;
+
+        if (cp == 0x3002 /* 。 */ || cp == 0xFF01 /* ！ */ || cp == 0xFF1F /* ？ */ ||
+            cp == 0xFF1B /* ； */ || cp == '.' || cp == '!' || cp == '?' ||
+            cp == ';' || cp == '\n') {
+            last_sentence = p;
+        } else if (cp == ' ' || cp == '\t' || cp == '\r') {
+            last_space = p;
+        }
+    }
+    return p;
+}
+
+// Translate a single chunk with the chosen engine; returns a malloc'd result
+// (caller frees) or NULL on failure. *engine_used is set to the engine label.
+static char* translate_one(const char* text, const char* source_lang,
+                           const char* target_lang, const char* engine,
+                           int verbose, const char* proxy, const char** engine_used) {
+    char* result = NULL;
+    *engine_used = "unknown";
+
+    if (strcmp(engine, "mymemory") == 0) {
+        *engine_used = "MyMemory";
+        result = translate_mymemory(text, source_lang, target_lang, verbose ? 1 : 0, proxy);
+    } else if (strcmp(engine, "bing") == 0) {
+        *engine_used = "Bing";
+        char* bing_result = malloc(XTRANS_RESULT_MAX);
+        if (bing_result && translate_bing_long(text, source_lang, target_lang, bing_result, XTRANS_RESULT_MAX, verbose ? 1 : 0, proxy)) {
+            result = bing_result;
+        } else {
+            if (bing_result) free(bing_result);
+            result = NULL;
+        }
+    } else if (strcmp(engine, "google") == 0) {
+        *engine_used = "Google";
+        result = translate_google(text, source_lang, target_lang, verbose ? 1 : 0, proxy);
+    } else if (strcmp(engine, "deepl") == 0) {
+        result = NULL;  // reserved
+    } else if (strcmp(engine, "yandex") == 0) {
+        result = NULL;  // reserved
+    } else {
+        // Hybrid mode reports which engine was actually used.
+        result = translate_hybrid_with_engine(text, source_lang, target_lang, verbose ? 1 : 0, engine_used, proxy);
+    }
+    return result;
+}
+
 static int xtrans(const char* text, const char* source_lang, const char* target_lang
         , const char* engine, int verbose, const char* proxy_val) {
     // Auto-detect source and target languages if target not specified
@@ -442,64 +664,91 @@ static int xtrans(const char* text, const char* source_lang, const char* target_
     if(verbose)
         printf("[DEBUG] proxy: %s\n", proxy_val);
 
-    // Translate
-    char* result = NULL;
-    const char* engine_used = "unknown";
-    if (strcmp(engine, "mymemory") == 0) {
-        engine_used = "MyMemory";
-        result = translate_mymemory(text, source_lang, target_lang, verbose?1:0, proxy_val);
-    } else if (strcmp(engine, "bing") == 0) {
-        engine_used = "Bing";
-        char* bing_result = malloc(1024);
-        if (bing_result && translate_bing_long(text, source_lang, target_lang, bing_result, 1024, verbose?1:0, proxy_val)) {
-            result = bing_result;
-        } else {
-            if (bing_result) free(bing_result);
-            result = NULL;
-        }
-    } else if (strcmp(engine, "google") == 0) {
-        engine_used = "Google";
-        result = translate_google(text, source_lang, target_lang, verbose?1:0, proxy_val);
-    } else if (strcmp(engine, "deepl") == 0) {
-        // engine_used = "DeepL";
-        // char* deepl_result = malloc(1024);
-        // if (deepl_result && translate_deepl(config.text, source_lang, target_lang, deepl_result, 1024, config.verbose, config.proxy)) {
-        //     result = deepl_result;
-        // } else {
-        //     if (deepl_result) free(deepl_result);
-        //     result = NULL;
-        // }
-    } else if (strcmp(engine, "yandex") == 0) {
-        // engine_used = "Yandex";
-        // char* yandex_result = malloc(1024);
-        // if (yandex_result && translate_yandex(config.text, source_lang, target_lang, yandex_result, 1024, config.verbose, config.proxy)) {
-        //     result = yandex_result;
-        // } else {
-        //     if (yandex_result) free(yandex_result);
-        //     result = NULL;
-        // }
-    } else {
-        // For hybrid mode, determine which engine was actually used
-        result = translate_hybrid_with_engine(text, source_lang, target_lang, verbose?1:0, &engine_used, proxy_val);
+    if (!engine || !engine[0]) {
+        engine = "hybrid";
     }
 
-    if (result) {
-        printf("[%s] %s\n", engine_used, result);
-        free(result);
-        return 0;
+    // Split long input into engine-sized chunks at sentence/space boundaries,
+    // translate each with the chosen engine, then stitch the pieces back so the
+    // whole paste is rendered as one block (upstream APIs cap request length).
+    size_t chunk_bytes = engine_chunk_bytes(engine);
+    int cjk_target = is_cjk_lang(target_lang);
+
+    char* combined = NULL;
+    size_t comb_len = 0, comb_cap = 0;
+    const char* engine_used = "unknown";
+    const char* cur_engine = engine;  // may switch to mymemory if Bing is unreachable
+    int chunks = 0, failed = 0, succeeded = 0;
+    const char* prev_end = NULL;  // end of the previous chunk's content in `text`
+
+    const char* p = text;
+    while (*p) {
+        const char* end = next_chunk_end(p, chunk_bytes);
+
+        // Trim surrounding whitespace inside [p, end).
+        const char* cs = p;
+        while (cs < end && (*cs == ' ' || *cs == '\t' || *cs == '\r' || *cs == '\n')) cs++;
+        size_t clen = (size_t)(end - cs);
+        while (clen > 0 && (cs[clen - 1] == ' ' || cs[clen - 1] == '\t' ||
+                            cs[clen - 1] == '\r' || cs[clen - 1] == '\n')) clen--;
+        p = end;
+        if (clen == 0) continue;
+
+        chunks++;
+        char* chunk = (char*)malloc(clen + 1);
+        if (!chunk) { failed++; continue; }
+        memcpy(chunk, cs, clen);
+        chunk[clen] = '\0';
+
+        const char* eu = "unknown";
+        char* res = translate_one(chunk, source_lang, target_lang, cur_engine, verbose, proxy_val, &eu);
+        free(chunk);
+        if (!res) { failed++; continue; }
+
+        engine_used = eu;
+        // If hybrid had to fall through to MyMemory, Bing is unreachable here;
+        // use MyMemory directly for the rest so we don't re-time-out per chunk.
+        if (strcmp(cur_engine, "mymemory") != 0 && strcmp(eu, "MyMemory") == 0) {
+            cur_engine = "mymemory";
+        }
+        // Rebuild the separator that chunk trimming removed between the previous
+        // chunk and this one, so line and paragraph breaks survive the split.
+        if (comb_len > 0) {
+            int nl = 0;
+            for (const char* q = prev_end; q < cs; q++) {
+                if (*q == '\n' && ++nl == 2) break;
+            }
+            if (nl >= 2) {
+                sb_append(&combined, &comb_len, &comb_cap, "\n\n", 2);
+            } else if (nl == 1) {
+                sb_append(&combined, &comb_len, &comb_cap, "\n", 1);
+            } else if (!cjk_target) {
+                sb_append(&combined, &comb_len, &comb_cap, " ", 1);
+            }
+        }
+        sb_append(&combined, &comb_len, &comb_cap, res, strlen(res));
+        prev_end = cs + clen;
+        free(res);
+        succeeded++;
+    }
+
+    int rc;
+    if (succeeded > 0 && combined) {
+        unescape_inplace(combined);
+        // Add the trailing newline only when the text does not already end in one.
+        size_t n = strlen(combined);
+        printf("[%s] %s%s", engine_used, combined,
+               (n > 0 && combined[n - 1] == '\n') ? "" : "\n");
+        if (failed > 0) {
+            fprintf(stderr, "[warning] %d/%d chunk(s) failed to translate\n", failed, chunks);
+        }
+        rc = (failed > 0) ? 1 : 0;
     } else {
         fprintf(stderr, "Translation failed\n");
-        return 1;
+        rc = 1;
     }
-}
-
-static void trim_line_end(char* s) {
-    if (!s) return;
-    size_t n = strlen(s);
-    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) {
-        s[n - 1] = '\0';
-        n--;
-    }
+    free(combined);
+    return rc;
 }
 
 static int interactive_trans(const char* source_lang,
@@ -507,42 +756,75 @@ static int interactive_trans(const char* source_lang,
                                  const char* engine,
                                  int verbose,
                                  const char* proxy) {
-    char line[8192];
+    char* acc = NULL;
+    size_t acc_cap = 0;
+    int is_console = stdin_is_console();
 
     printf("xtrans interactive mode:\n");
-    printf("    Input text and press Enter to translate. Use :q / quit / exit or Ctrl+D to quit.\n");
+    printf("    Input text and press Enter to translate. Pasted multi-line text is\n");
+    printf("    translated as one block, keeping its line breaks. Use :q / quit / exit\n");
+    printf("    or Ctrl+D to quit.\n");
 
     for (;;) {
+        size_t acc_len = 0;
+        if (acc) acc[0] = '\0';
+
         printf("> ");
         fflush(stdout);
 
-        if (!fgets(line, sizeof(line), stdin)) {
+        if (!read_line_append(&acc, &acc_len, &acc_cap) && acc_len == 0) {
             printf("\n");
-            break;
+            break;  // EOF
         }
 
-        // If the input line is longer than our buffer, consume the rest.
-        if (strchr(line, '\n') == NULL && !feof(stdin)) {
-            int ch;
-            while ((ch = getchar()) != '\n' && ch != EOF) {}
+        // A paste delivers every line at once: while more input is already
+        // queued, keep reading and join the lines into a single block.
+        int merged = 0;
+        while (is_console && input_pending(50)) {
+            char* more = NULL;
+            size_t more_len = 0, more_cap = 0;
+            if (!read_line_append(&more, &more_len, &more_cap) && more_len == 0) {
+                free(more);
+                break;
+            }
+            // Keep the line break the reader stripped, so pasted structure
+            // (headings, list items, paragraphs) survives. An empty line
+            // contributes only its break, producing a blank line.
+            sb_append(&acc, &acc_len, &acc_cap, "\n", 1);
+            if (more_len > 0) {
+                sb_append(&acc, &acc_len, &acc_cap, more, more_len);
+            }
+            merged = 1;
+            free(more);
         }
 
-        trim_line_end(line);
+        // Trim surrounding whitespace.
+        char* text = acc;
+        while (*text == ' ' || *text == '\t' || *text == '\r' || *text == '\n') text++;
+        size_t tl = strlen(text);
+        while (tl > 0 && (text[tl - 1] == ' ' || text[tl - 1] == '\t' ||
+                          text[tl - 1] == '\r' || text[tl - 1] == '\n')) {
+            text[--tl] = '\0';
+        }
 
-        if (line[0] == '\0') {
+        if (text[0] == '\0') {
             continue;
         }
 
-        if (strcmp(line, ":q") == 0 ||
-            strcmp(line, "q") == 0 ||
-            strcmp(line, "quit") == 0 ||
-            strcmp(line, "exit") == 0) {
+        // Quit commands only apply to a single typed line, never inside a paste.
+        if (!merged &&
+            (strcmp(text, ":q") == 0 ||
+             strcmp(text, "q") == 0 ||
+             strcmp(text, "quit") == 0 ||
+             strcmp(text, "exit") == 0)) {
             break;
         }
 
-        xtrans(line, source_lang, target_lang, engine, verbose, proxy);
+        xtrans(text, source_lang, target_lang, engine, verbose, proxy);
         fflush(stdout);
     }
+
+    free(acc);
     xargs_cleanup();
 
     return 0;
