@@ -41,6 +41,10 @@ xtrans is a lightweight command-line translation tool that supports multiple tra
 # SOCKS5 proxy
 ./xtrans.exe -e google "Hello world" -t zh -x socks5://127.0.0.1:1080
 
+# Run the live Google test through the same local SOCKS5 proxy.
+# Override GOOGLE_TEST_PROXY to use another address. make check stays offline.
+make check-google
+
 # HTTP CONNECT proxy
 ./xtrans.exe -e mymemory "Hello world" -t fr --proxy http://127.0.0.1:8888
 

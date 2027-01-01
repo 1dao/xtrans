@@ -122,6 +122,18 @@ all: $(TARGET)
 
 build: all
 
+# Opt-in network test. Keep the normal check target offline.
+GOOGLE_TEST_PROXY ?= socks5://127.0.0.1:1080
+check-google: $(TARGET)
+	@result=$$(./$(TARGET) -e google -s en -t zh-cn -x "$(GOOGLE_TEST_PROXY)" \
+		"Ticket 12345 is ready. Ticket 67890 is closed.") || exit 1; \
+	printf '%s\n' "$$result"; \
+	case "$$result" in \
+		"[Google] "*12345*67890*) ;; \
+		*) echo "Expected Google translation with both ticket numbers" >&2; exit 1 ;; \
+	esac; \
+	case "$$result" in *"Ticket "*) echo "Untranslated input" >&2; exit 1 ;; esac
+
 check:
 	@mkdir -p $(dir $(CHECK_TARGET))
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $(INCLUDES) \
@@ -207,4 +219,4 @@ ifeq ($(PLATFORM),MINGW64)
 	@echo "  Debug:    包含调试信息，无优化"
 endif
 
-.PHONY: all build check debug release tiny clean rebuild help
+.PHONY: all build check check-google debug release tiny clean rebuild help
