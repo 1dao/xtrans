@@ -6,6 +6,7 @@
 #include "xhttpc.h"
 #include "xtrans_bing.h"
 #include "xtrans_google.h"
+#include "xtrans_text.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -125,16 +126,15 @@ char* translate_mymemory(const char* text, const char* source, const char* targe
     }
 
     // Extract JSON body from HTTP response
-    char* json_start = strstr(response_buffer, "\r\n\r\n");
+    char* json_start = httpc_text_body(response_buffer);
     if (!json_start) {
         fprintf(stderr, "Invalid HTTP response format\n");
         return NULL;
     }
-    json_start += 4;
 
     char buff[1024*10];
-    if (!httpc_extract_pattern(json_start, "\"translatedText\":\"", "\"", buff, sizeof(buff))) {
-        fprintf(stderr, "Failed to extract params_AbusePreventionHelper from response\n");
+    if (!httpc_extract_json_string(json_start, "translatedText", buff, sizeof(buff))) {
+        fprintf(stderr, "Failed to extract translatedText from response\n");
         return NULL;
     }
 
@@ -145,141 +145,6 @@ char* translate_mymemory(const char* text, const char* source, const char* targe
     }
     strcpy(result, buff);
     return result;
-}
-
-// Bing translation function (from xtrans.c)
-// Returns: >0 on success, 0 on failure, -1 on unsupported language pair
-int translate_bing(const char* text, const char* source_lang, const char* target_lang, char* result, size_t result_len, int verbose, const char* proxy) {
-    if (!text || !result || result_len == 0) return 0;
-
-    if (!source_lang || !target_lang) {
-        fprintf(stderr, "[DEBUG] translate_bing: source_lang or target_lang is NULL\n");
-        return 0;
-    }
-
-    // Check if Bing supports this language pair (Bing dict only supports Chinese and English)
-    int is_zh_source = (strcmp(source_lang, "zh") == 0 || strcmp(source_lang, "zh-cn") == 0 || strcmp(source_lang, "zh-tw") == 0);
-    int is_zh_target = (strcmp(target_lang, "zh") == 0 || strcmp(target_lang, "zh-cn") == 0 || strcmp(target_lang, "zh-tw") == 0);
-    int is_en_source = (strcmp(source_lang, "en") == 0);
-    int is_en_target = (strcmp(target_lang, "en") == 0);
-
-    // Bing dict only supports Chinese <-> English
-    int is_supported = ((is_zh_source && is_en_target) || (is_en_source && is_zh_target));
-
-    if (!is_supported) {
-        return -1;  // Signal unsupported language pair
-    }
-
-    // URL encode text
-    char* encoded_text = httpc_url_encode(text);
-    if (!encoded_text) {
-        fprintf(stderr, "Failed to encode text\n");
-        return 0;
-    }
-
-    // Build request - use proper setlang parameter based on language direction
-    char url[2048];
-    if (is_zh_source && is_en_target) {
-        // Chinese to English
-        snprintf(url, sizeof(url), "/dict/search?q=%s&mkt=zh-CN&setlang=en", encoded_text);
-    } else {
-        // English to Chinese
-        snprintf(url, sizeof(url), "/dict/search?q=%s&mkt=zh-CN&setlang=zh", encoded_text);
-    }
-    free(encoded_text);
-
-    // Configure HTTP client
-    httpc_config_t config = {
-        .server_host = "cn.bing.com",
-        .server_port = "443",
-        .is_https = 1,
-        .ca_cert_path = "",
-        .debug_level = verbose ? 1 : 0,
-
-        // HTTP request (complete string)
-        .request = NULL,
-
-        // HTTP request components (not used when request is provided)
-        .method = "GET",
-        .url_path = url,
-        .content_type = NULL,
-        .user_agent = NULL,
-        .data = NULL,
-        .data_length = 0,
-        .extra_headers = NULL,
-
-        // Proxy configuration
-        .proxy = proxy
-    };
-
-    // Initialize client and send request
-    httpc_client_t* client = httpc_client_init(&config);
-    if (!client) {
-        fprintf(stderr, "Failed to initialize HTTP client\n");
-        return 0;
-    }
-
-    // Receive response
-    char response_buffer[16384];
-    size_t actual_read = 0;
-
-    httpc_err_t err = httpc_client_request(client, response_buffer, sizeof(response_buffer), &actual_read);
-    httpc_client_free(client);
-
-    if (err != HTTPC_SUCCESS) {
-        if (verbose) {
-            fprintf(stderr, "Bing request failed with error %d\n", err);
-        }
-        return 0;
-    }
-
-    if (verbose) {
-        printf("Bing Response:\n%s\n", response_buffer);
-    }
-
-    // Parse Bing response
-    const char* meta_start = strstr(response_buffer, "<meta name=\"description\" content=\"");
-    if (!meta_start) {
-        if (verbose) {
-            fprintf(stderr, "Bing parse failed: no meta description found\n");
-        }
-        return 0;
-    }
-
-    meta_start += strlen("<meta name=\"description\" content=\"");
-
-    const char* web_end = strstr(meta_start, "\" />");
-    if (!web_end) {
-        web_end = response_buffer + strlen(response_buffer);
-    }
-
-    size_t web_len = web_end - meta_start;
-    size_t copy_len = (web_len > result_len - 1) ? result_len - 1 : web_len;
-    strncpy(result, meta_start, copy_len);
-    result[copy_len] = '\0';
-
-    if (verbose) {
-        printf("Extracted Bing result: %s\n", result);
-    }
-
-    return 1;
-}
-
-// Helper function to check if Bing result indicates failed translation
-int is_bing_translation_failed(const char* result) {
-    if (!result || strlen(result) == 0) return 1;
-
-    // Check for failed/placeholder responses
-    if (strstr(result, "search?q=") != NULL) return 1;
-
-    // Check for generic dictionary responses (no actual translation)
-    if (strcmp(result, "Dictionary") == 0) return 1;
-    if (strcmp(result, "词典") == 0) return 1;
-
-    // Check if result just repeats the input or is too short
-    if (strlen(result) < 3) return 1;
-
-    return 0;
 }
 
 // Hybrid translation function with engine tracking
@@ -314,10 +179,11 @@ char* translate_hybrid_with_engine(const char* text, const char* source_lang, co
     char* result = NULL;
 
     // 1) Try the Bing dictionary for short phrases.
-    char* bing_result = malloc(XTRANS_RESULT_MAX);
+    char* bing_result = utf8_len < 100 && !strchr(utf8_buf, '\n')
+        ? malloc(XTRANS_RESULT_MAX) : NULL;
     if (bing_result) {
         int bing_status = translate_bing(utf8_buf, source_lang, target_lang, bing_result, XTRANS_RESULT_MAX, verbose, proxy);
-        if (bing_status > 0 && !is_bing_translation_failed(bing_result)) {
+        if (bing_status > 0) {
             if (verbose) printf("[DEBUG] Bing dictionary result is valid\n");
             *engine_used = "Bing";
             result = bing_result;
@@ -393,7 +259,7 @@ void print_usage(const char* program_name) {
     printf("\n");
     printf("NOTICE: \n");
     printf("    Optimization: Short sentences (<100 chars) use Bing for fast translation,\n");
-    printf("    Long sentences use MyMemory. Enable --verbose to see which service is used.\n");
+    printf("    Longer text uses Bing full-text translation with MyMemory fallback.\n");
     printf("\n");
 }
 
@@ -403,6 +269,7 @@ void print_usage(const char* program_name) {
 
 // Append n bytes to a growable string buffer; returns 1 on success.
 static int sb_append(char** buf, size_t* len, size_t* cap, const char* src, size_t n) {
+    if (n > SIZE_MAX - *len - 1) return 0;
     if (*len + n + 1 > *cap) {
         size_t nc = *cap ? *cap : 256;
         while (nc < *len + n + 1) {
@@ -421,13 +288,13 @@ static int sb_append(char** buf, size_t* len, size_t* cap, const char* src, size
 }
 
 // Read one logical line (newline stripped) from stdin, appending into buf.
-// Returns 1 if any data was read, 0 on EOF before reading anything.
+// Returns 1 for a line, 0 for EOF, -1 if reading or appending failed.
 static int read_line_append(char** buf, size_t* len, size_t* cap) {
     char chunk[4096];
     int got = 0;
     for (;;) {
         if (!fgets(chunk, sizeof(chunk), stdin)) {
-            return got;
+            return ferror(stdin) ? -1 : got;
         }
         got = 1;
         size_t cl = strlen(chunk);
@@ -436,7 +303,7 @@ static int read_line_append(char** buf, size_t* len, size_t* cap) {
             cl--;
             if (cl > 0 && chunk[cl - 1] == '\r') cl--;
         }
-        if (!sb_append(buf, len, cap, chunk, cl)) return got;
+        if (!sb_append(buf, len, cap, chunk, cl)) return -1;
         if (has_nl) break;
     }
     return 1;
@@ -502,56 +369,6 @@ static int input_pending(unsigned wait_ms) {
 #endif
 }
 
-// Convert the backslash escapes the response parsers leave behind (newline, tab,
-// carriage return, quote, slash, backslash) in place. \uXXXX is already decoded
-// upstream by httpc_decode_unicode. The result is never longer than the input,
-// so the in-place rewrite is safe.
-static void unescape_inplace(char* s) {
-    char* r = s;
-    char* w = s;
-    while (*r) {
-        if (*r != '\\' || r[1] == '\0') {
-            *w++ = *r++;
-            continue;
-        }
-        switch (r[1]) {
-            case 'n': *w++ = '\n'; r += 2; break;
-            case 't': *w++ = '\t'; r += 2; break;
-            case 'r': *w++ = '\r'; r += 2; break;
-            case '"': *w++ = '"';  r += 2; break;
-            case '/': *w++ = '/';  r += 2; break;
-            case '\\': *w++ = '\\'; r += 2; break;
-            default:
-                *w++ = *r++;  // unknown escape: keep backslash, copy next normally
-                break;
-        }
-    }
-    *w = '\0';
-}
-
-// Decode one UTF-8 code point at s; returns bytes consumed, stores it in *cp.
-static int utf8_next(const char* s, unsigned* cp) {
-    unsigned char c = (unsigned char)s[0];
-    if (c < 0x80) { *cp = c; return 1; }
-    if ((c & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
-        *cp = ((unsigned)(c & 0x1F) << 6) | (unsigned)(s[1] & 0x3F);
-        return 2;
-    }
-    if ((c & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
-        *cp = ((unsigned)(c & 0x0F) << 12) | ((unsigned)(s[1] & 0x3F) << 6) |
-              (unsigned)(s[2] & 0x3F);
-        return 3;
-    }
-    if ((c & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 &&
-        (s[3] & 0xC0) == 0x80) {
-        *cp = ((unsigned)(c & 0x07) << 18) | ((unsigned)(s[1] & 0x3F) << 12) |
-              ((unsigned)(s[2] & 0x3F) << 6) | (unsigned)(s[3] & 0x3F);
-        return 4;
-    }
-    *cp = c;  // invalid byte, pass through
-    return 1;
-}
-
 // Safe per-request chunk size (bytes) for each engine's upstream limit.
 static size_t engine_chunk_bytes(const char* engine) {
     if (!engine) return 400;
@@ -569,37 +386,6 @@ static int is_cjk_lang(const char* lang) {
     if (!lang) return 0;
     return strncmp(lang, "zh", 2) == 0 || strcmp(lang, "ja") == 0 ||
            strcmp(lang, "ko") == 0 || strcmp(lang, "yue") == 0;
-}
-
-// Return the end of the next chunk starting at `start`: at most max_bytes,
-// preferring to break right after sentence punctuation, then after whitespace,
-// never splitting a UTF-8 code point. Always advances by at least one code point.
-static const char* next_chunk_end(const char* start, size_t max_bytes) {
-    const char* p = start;
-    const char* last_sentence = NULL;  // just after sentence-ending punctuation
-    const char* last_space = NULL;     // just after a space / newline
-    size_t bytes = 0;
-
-    while (*p) {
-        unsigned cp;
-        int n = utf8_next(p, &cp);
-        if (bytes + (size_t)n > max_bytes && bytes > 0) {
-            if (last_sentence) return last_sentence;
-            if (last_space) return last_space;
-            return p;  // hard break on a code-point boundary
-        }
-        p += n;
-        bytes += (size_t)n;
-
-        if (cp == 0x3002 /* 。 */ || cp == 0xFF01 /* ！ */ || cp == 0xFF1F /* ？ */ ||
-            cp == 0xFF1B /* ； */ || cp == '.' || cp == '!' || cp == '?' ||
-            cp == ';' || cp == '\n') {
-            last_sentence = p;
-        } else if (cp == ' ' || cp == '\t' || cp == '\r') {
-            last_space = p;
-        }
-    }
-    return p;
 }
 
 // Translate a single chunk with the chosen engine; returns a malloc'd result
@@ -625,10 +411,6 @@ static char* translate_one(const char* text, const char* source_lang,
     } else if (strcmp(engine, "google") == 0) {
         *engine_used = "Google";
         result = translate_google(text, source_lang, target_lang, verbose ? 1 : 0, proxy);
-    } else if (strcmp(engine, "deepl") == 0) {
-        result = NULL;  // reserved
-    } else if (strcmp(engine, "yandex") == 0) {
-        result = NULL;  // reserved
     } else {
         // Hybrid mode reports which engine was actually used.
         result = translate_hybrid_with_engine(text, source_lang, target_lang, verbose ? 1 : 0, engine_used, proxy);
@@ -654,18 +436,19 @@ static int xtrans(const char* text, const char* source_lang, const char* target_
     } else if (!source_lang || (source_lang && strcmp(source_lang, "auto") == 0)) {
         // Auto-detect source if target is specified but source is not
         const char* detected = httpc_detect_language(text);
-        if (strcmp(detected, target_lang) != 0) {
-            source_lang = detected;
-            if (verbose) {
-                printf("Auto-detect source: %s\n", source_lang);
-            }
-        }
+        source_lang = detected;
+        if (verbose) printf("Auto-detect source: %s\n", source_lang);
     }
     if(verbose)
-        printf("[DEBUG] proxy: %s\n", proxy_val);
+        printf("[DEBUG] proxy: %s\n", proxy_val ? "configured" : "disabled");
 
     if (!engine || !engine[0]) {
         engine = "hybrid";
+    }
+    if (strcmp(engine, "hybrid") && strcmp(engine, "bing") &&
+        strcmp(engine, "google") && strcmp(engine, "mymemory")) {
+        fprintf(stderr, "Unsupported translation engine: %s\n", engine);
+        return 1;
     }
 
     // Split long input into engine-sized chunks at sentence/space boundaries,
@@ -678,12 +461,12 @@ static int xtrans(const char* text, const char* source_lang, const char* target_
     size_t comb_len = 0, comb_cap = 0;
     const char* engine_used = "unknown";
     const char* cur_engine = engine;  // may switch to mymemory if Bing is unreachable
-    int chunks = 0, failed = 0, succeeded = 0;
+    int chunks = 0, failed = 0;
     const char* prev_end = NULL;  // end of the previous chunk's content in `text`
 
     const char* p = text;
     while (*p) {
-        const char* end = next_chunk_end(p, chunk_bytes);
+        const char* end = xtrans_next_chunk_end(p, chunk_bytes);
 
         // Trim surrounding whitespace inside [p, end).
         const char* cs = p;
@@ -696,16 +479,69 @@ static int xtrans(const char* text, const char* source_lang, const char* target_
 
         chunks++;
         char* chunk = (char*)malloc(clen + 1);
-        if (!chunk) { failed++; continue; }
+        if (!chunk) goto allocation_error;
         memcpy(chunk, cs, clen);
         chunk[clen] = '\0';
 
-        const char* eu = "unknown";
-        char* res = translate_one(chunk, source_lang, target_lang, cur_engine, verbose, proxy_val, &eu);
-        free(chunk);
-        if (!res) { failed++; continue; }
+        char* protected_chunk = NULL;
+        xtrans_protection_t* protection = NULL;
+        if (!xtrans_protect_text(chunk, &protected_chunk, &protection)) {
+            free(chunk);
+            goto allocation_error;
+        }
 
-        engine_used = eu;
+        const char* eu = "unknown";
+        char* res = translate_one(chunk, source_lang, target_lang,
+                                  cur_engine, verbose, proxy_val, &eu);
+        if (res && !*res) { free(res); res = NULL; }
+
+        // Prefer the untouched source text because it gives the translation
+        // engine the best grammatical context. If it mutates a technical token,
+        // retry only that chunk with placeholders and restore them byte-for-byte.
+        if (res && !xtrans_validate_text(res, protection)) {
+            free(res);
+            const char* retry_engine = "unknown";
+            res = strlen(protected_chunk) <= chunk_bytes ?
+                translate_one(protected_chunk, source_lang, target_lang,
+                              cur_engine, verbose, proxy_val, &retry_engine) : NULL;
+            eu = retry_engine;
+            if (res) {
+                char* restored = NULL;
+                if (xtrans_restore_text(res, protection, &restored)) {
+                    free(res);
+                    res = restored;
+                } else {
+                    free(res);
+                    res = NULL;
+                }
+            }
+        }
+
+        if (res) {
+            char* polished = NULL;
+            if (xtrans_apply_zh_technical_glossary(chunk, target_lang, res, &polished)) {
+                if (xtrans_validate_text(polished, protection)) {
+                    free(res);
+                    res = polished;
+                } else {
+                    free(polished);
+                }
+            } else if (verbose) {
+                fprintf(stderr, "[warning] technical glossary post-processing failed\n");
+            }
+        }
+
+        free(protected_chunk);
+        xtrans_free_protection(protection);
+        if (!res) {
+            fprintf(stderr, "[warning] chunk %d failed, keeping original text\n", chunks);
+            res = chunk;
+            failed++;
+        } else {
+            free(chunk);
+            engine_used = eu;
+        }
+
         // If hybrid had to fall through to MyMemory, Bing is unreachable here;
         // use MyMemory directly for the rest so we don't re-time-out per chunk.
         if (strcmp(cur_engine, "mymemory") != 0 && strcmp(eu, "MyMemory") == 0) {
@@ -718,26 +554,23 @@ static int xtrans(const char* text, const char* source_lang, const char* target_
             for (const char* q = prev_end; q < cs; q++) {
                 if (*q == '\n' && ++nl == 2) break;
             }
-            if (nl >= 2) {
-                sb_append(&combined, &comb_len, &comb_cap, "\n\n", 2);
-            } else if (nl == 1) {
-                sb_append(&combined, &comb_len, &comb_cap, "\n", 1);
-            } else if (!cjk_target) {
-                sb_append(&combined, &comb_len, &comb_cap, " ", 1);
+            const char* sep = nl >= 2 ? "\n\n" : nl == 1 ? "\n" : cjk_target ? "" : " ";
+            if (!sb_append(&combined, &comb_len, &comb_cap, sep, strlen(sep))) {
+                free(res);
+                goto allocation_error;
             }
         }
-        sb_append(&combined, &comb_len, &comb_cap, res, strlen(res));
+        int appended = sb_append(&combined, &comb_len, &comb_cap, res, strlen(res));
         prev_end = cs + clen;
         free(res);
-        succeeded++;
+        if (!appended) goto allocation_error;
     }
 
     int rc;
-    if (succeeded > 0 && combined) {
-        unescape_inplace(combined);
+    if (combined) {
         // Add the trailing newline only when the text does not already end in one.
         size_t n = strlen(combined);
-        printf("[%s] %s%s", engine_used, combined,
+        printf("[%s] %s%s", chunks == failed ? "Original" : engine_used, combined,
                (n > 0 && combined[n - 1] == '\n') ? "" : "\n");
         if (failed > 0) {
             fprintf(stderr, "[warning] %d/%d chunk(s) failed to translate\n", failed, chunks);
@@ -749,6 +582,11 @@ static int xtrans(const char* text, const char* source_lang, const char* target_
     }
     free(combined);
     return rc;
+
+allocation_error:
+    free(combined);
+    fprintf(stderr, "Not enough memory to translate the complete document\n");
+    return 1;
 }
 
 static int interactive_trans(const char* source_lang,
@@ -760,42 +598,34 @@ static int interactive_trans(const char* source_lang,
     size_t acc_cap = 0;
     int is_console = stdin_is_console();
 
-    printf("xtrans interactive mode:\n");
-    printf("    Input text and press Enter to translate. Pasted multi-line text is\n");
-    printf("    translated as one block, keeping its line breaks. Use :q / quit / exit\n");
-    printf("    or Ctrl+D to quit.\n");
+    if (is_console) {
+        printf("xtrans interactive mode:\n");
+        printf("    Input text and press Enter to translate. Pasted multi-line text is\n");
+        printf("    translated as one block, keeping its line breaks. Use :q / quit / exit\n");
+        printf("    or Ctrl+D to quit.\n");
+    }
 
+    int rc = 0;
     for (;;) {
         size_t acc_len = 0;
         if (acc) acc[0] = '\0';
-
-        printf("> ");
-        fflush(stdout);
-
-        if (!read_line_append(&acc, &acc_len, &acc_cap) && acc_len == 0) {
-            printf("\n");
-            break;  // EOF
+        if (is_console) {
+            printf("> ");
+            fflush(stdout);
         }
 
-        // A paste delivers every line at once: while more input is already
-        // queued, keep reading and join the lines into a single block.
-        int merged = 0;
-        while (is_console && input_pending(50)) {
-            char* more = NULL;
-            size_t more_len = 0, more_cap = 0;
-            if (!read_line_append(&more, &more_len, &more_cap) && more_len == 0) {
-                free(more);
-                break;
-            }
-            // Keep the line break the reader stripped, so pasted structure
-            // (headings, list items, paragraphs) survives. An empty line
-            // contributes only its break, producing a blank line.
-            sb_append(&acc, &acc_len, &acc_cap, "\n", 1);
-            if (more_len > 0) {
-                sb_append(&acc, &acc_len, &acc_cap, more, more_len);
-            }
-            merged = 1;
-            free(more);
+        // Pipes form one document through EOF. In a console, merge queued lines only.
+        int lines = 0;
+        do {
+            if (lines && !sb_append(&acc, &acc_len, &acc_cap, "\n", 1)) goto read_error;
+            int got = read_line_append(&acc, &acc_len, &acc_cap);
+            if (got < 0) goto read_error;
+            if (!got) break;
+            lines++;
+        } while (!is_console || input_pending(50));
+        if (!lines) {
+            if (is_console) printf("\n");
+            break;
         }
 
         // Trim surrounding whitespace.
@@ -812,7 +642,7 @@ static int interactive_trans(const char* source_lang,
         }
 
         // Quit commands only apply to a single typed line, never inside a paste.
-        if (!merged &&
+        if (is_console && lines == 1 &&
             (strcmp(text, ":q") == 0 ||
              strcmp(text, "q") == 0 ||
              strcmp(text, "quit") == 0 ||
@@ -820,14 +650,18 @@ static int interactive_trans(const char* source_lang,
             break;
         }
 
-        xtrans(text, source_lang, target_lang, engine, verbose, proxy);
+        rc = xtrans(text, source_lang, target_lang, engine, verbose, proxy);
         fflush(stdout);
+        if (!is_console) break;
     }
 
     free(acc);
-    xargs_cleanup();
+    return rc;
 
-    return 0;
+read_error:
+    fprintf(stderr, "Unable to read the complete input\n");
+    free(acc);
+    return 1;
 }
 
 int main(int argc, char* argv[]) {
@@ -855,6 +689,9 @@ int main(int argc, char* argv[]) {
     const char* verbose     = xargs_get("v");
     const char* help_val    = xargs_get("h");
     const char* no_proxy    = xargs_get("no-proxy");
+    if (xargs_get("no-bing") && (!strcmp(engine, "hybrid") || !strcmp(engine, "bing"))) {
+        engine = "mymemory";
+    }
     const char* proxy_val   = NULL;
     if(!no_proxy) {
         proxy_val = xargs_get("x");
@@ -887,10 +724,13 @@ int main(int argc, char* argv[]) {
 
     // Get text to translate
     const char* text = xargs_get_other();
+    int rc;
     if (!text || !text[0]) {
-        print_usage(argv[0]);
-        return interactive_trans(source_lang, target_lang, engine, verbose ? 1 : 0, proxy_val);
+        if (stdin_is_console()) print_usage(argv[0]);
+        rc = interactive_trans(source_lang, target_lang, engine, verbose ? 1 : 0, proxy_val);
     } else {
-        return xtrans(text, source_lang, target_lang, engine, verbose ? 1 : 0, proxy_val);
+        rc = xtrans(text, source_lang, target_lang, engine, verbose ? 1 : 0, proxy_val);
     }
+    xargs_cleanup();
+    return rc;
 }

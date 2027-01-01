@@ -5,17 +5,26 @@
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/error.h"
+#include "mbedtls/base64.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
-#include <string.h>  // for strndup
+#include <errno.h>
+#ifdef _WIN32
+#define header_ncasecmp _strnicmp
+#else
+#include <strings.h>
+#define header_ncasecmp strncasecmp
+#endif
 
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#ifdef _MSC_VER
 #pragma comment(lib, "ws2_32.lib")
+#endif
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -471,14 +480,19 @@ static httpc_err_t http_connect_proxy(httpc_client_t* client, const char* target
         // 使用Base64编码用户名:密码
         char creds[256];
         int creds_len = snprintf(creds, sizeof(creds), "%s:%s",
-                                proxy->username,
-                                proxy->password);
+                                 proxy->username, proxy->password);
+        if (creds_len < 0 || (size_t)creds_len >= sizeof(creds)) {
+            return HTTPC_ERR_PROXY_AUTH;
+        }
 
-        // 简单的Base64编码（仅用于演示，生产环境需要完整实现）
-        // 这里使用一个简化的实现
         char b64_creds[512];
-        int b64_len = 0;
-        // 省略Base64编码实现，实际项目中需要补充
+        size_t b64_len = 0;
+        if (mbedtls_base64_encode((unsigned char*)b64_creds, sizeof(b64_creds) - 1,
+                                  &b64_len, (const unsigned char*)creds,
+                                  (size_t)creds_len) != 0) {
+            return HTTPC_ERR_PROXY_AUTH;
+        }
+        b64_creds[b64_len] = '\0';
 
         req_len += snprintf(connect_req + req_len, sizeof(connect_req) - req_len,
                           "Proxy-Authorization: Basic %s\r\n", b64_creds);
@@ -707,6 +721,56 @@ httpc_err_t httpc_parse_response(const char* response_data, httpc_response_t* re
     return HTTPC_SUCCESS;
 }
 
+char* httpc_text_body(char* response) {
+    char* headers_end = response ? strstr(response, "\r\n\r\n") : NULL;
+    if (!headers_end) return NULL;
+    char* body = headers_end + 4;
+    char* end = body + strlen(body);
+    int chunked = 0;
+    for (char* line = response; line < headers_end; ) {
+        char* next = strstr(line, "\r\n");
+        char* header = line;
+        line = next + 2;
+        if (header_ncasecmp(header, "Transfer-Encoding:", 18) == 0) {
+            char* value = header + 18;
+            value += strspn(value, " \t");
+            if (header_ncasecmp(value, "chunked", 7) ||
+                value + 7 + strspn(value + 7, " \t") != next) return NULL;
+            chunked = 1;
+        } else if (header_ncasecmp(header, "Content-Length:", 15) == 0) {
+            char* value = header + 15;
+            value += strspn(value, " \t");
+            char* tail;
+            if (!isdigit((unsigned char)*value) ||
+                strtoull(value, &tail, 10) != (size_t)(end - body) ||
+                tail + strspn(tail, " \t") != next) return NULL;
+        }
+    }
+    if (!chunked) return body;
+
+    char* out = body;
+    char* p = body;
+    for (;;) {
+        if (!isxdigit((unsigned char)*p)) return NULL;
+        char* tail;
+        errno = 0;
+        unsigned long long len = strtoull(p, &tail, 16);
+        if (errno || (*tail != ';' && *tail != '\r')) return NULL;
+        char* line_end = strstr(tail, "\r\n");
+        if (!line_end) return NULL;
+        p = line_end + 2;
+        if (!len) {
+            if (strncmp(p, "\r\n", 2) && !strstr(p, "\r\n\r\n")) return NULL;
+            *out = '\0';
+            return body;
+        }
+        if (len > (size_t)(end - p) || strncmp(p + len, "\r\n", 2)) return NULL;
+        memmove(out, p, (size_t)len);
+        out += len;
+        p += len + 2;
+    }
+}
+
 /**
  * @brief 从URL解析主机和路径
  */
@@ -758,7 +822,7 @@ static httpc_err_t parse_url(const char* url, char* host, size_t host_len, char*
 /**
  * @brief 动态拼接HTTP请求字符串
  */
-char* httpc_build_request(const httpc_config_t* config) {
+static char* build_request(const httpc_config_t* config, size_t* request_len) {
     if (!config) {
         return NULL;
     }
@@ -770,92 +834,43 @@ char* httpc_build_request(const httpc_config_t* config) {
             return NULL;
         }
         strcpy(request, config->request);
+        *request_len = strlen(config->request);
         return request;
     }
 
     // 模式1：动态构建请求
-    if (!config->method || !config->url_path) {
-        return NULL;
-    }
+    if (!config->method || !config->url_path || !config->server_host) return NULL;
 
-    // 计算所需缓冲区大小
-    size_t buffer_size = 4096; // 基础大小
-    if (config->data && config->data_length > 0) {
-        buffer_size += config->data_length + 1024; // 额外空间给数据和其他头部
-    }
-    if (config->extra_headers) {
-        buffer_size += strlen(config->extra_headers) + 256;
-    }
+    size_t data_len = config->data ? (config->data_length ? config->data_length :
+                                     strlen(config->data)) : 0;
+    const char* agent = config->user_agent ? config->user_agent :
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0.0) Safari/537.36";
+    const char* type = config->content_type ? config->content_type :
+        "application/x-www-form-urlencoded";
+    const char* extra = config->extra_headers ? config->extra_headers : "";
+    char length_header[64] = "";
+    if (data_len) snprintf(length_header, sizeof(length_header), "\r\nContent-Length: %zu\r\n", data_len);
 
-    char* request = malloc(buffer_size);
-    if (!request) {
-        return NULL;
-    }
-
-    // 开始构建请求
-    int pos = 0;
-
-    // 请求行
-    pos += snprintf(request + pos, buffer_size - pos,
-                   "%s %s HTTP/1.1\r\n",
-                   config->method, config->url_path);
-
-    // Host头部
-    pos += snprintf(request + pos, buffer_size - pos,
-                   "Host: %s\r\n",
-                   config->server_host);
-
-    // Connection头部
-    pos += snprintf(request + pos, buffer_size - pos,
-                   "Connection: close\r\n");
-
-    // User-Agent头部
-    if (config->user_agent) {
-        pos += snprintf(request + pos, buffer_size - pos,
-                       "User-Agent: %s\r\n",
-                       config->user_agent);
-    } else {
-        pos += snprintf(request + pos, buffer_size - pos,
-                       "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0.0) Safari/537.36\r\n");
-    }
-
-    // Content-Type头部（如果有数据）
-    if (config->data && (config->data_length > 0 || strlen(config->data) > 0)) {
-        if (config->content_type) {
-            pos += snprintf(request + pos, buffer_size - pos,
-                           "Content-Type: %s\r\n",
-                           config->content_type);
-        } else {
-            pos += snprintf(request + pos, buffer_size - pos,
-                           "Content-Type: application/x-www-form-urlencoded\r\n");
-        }
-
-        // Content-Length头部
-        size_t data_len = config->data_length > 0 ? config->data_length : strlen(config->data);
-        pos += snprintf(request + pos, buffer_size - pos,
-                       "Content-Length: %zu\r\n",
-                       data_len);
-    }
-
-    // 额外头部
-    if (config->extra_headers) {
-        pos += snprintf(request + pos, buffer_size - pos,
-                       "%s\r\n",
-                       config->extra_headers);
-    }
-
-    // 结束头部
-    pos += snprintf(request + pos, buffer_size - pos, "\r\n");
-
-    // 添加数据（如果有）
-    if (config->data && (config->data_length > 0 || strlen(config->data) > 0)) {
-        size_t data_len = config->data_length > 0 ? config->data_length : strlen(config->data);
-        memcpy(request + pos, config->data, data_len);
-        pos += (int)data_len;
-    }
-
-    request[pos] = '\0';
+    const char* format = "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n"
+                         "User-Agent: %s\r\n%s%s%s%s%s\r\n";
+    int size = snprintf(NULL, 0, format, config->method, config->url_path, config->server_host,
+                        agent, data_len ? "Content-Type: " : "", data_len ? type : "",
+                        length_header, extra, *extra ? "\r\n" : "");
+    if (size < 0 || data_len > SIZE_MAX - (size_t)size - 1) return NULL;
+    *request_len = (size_t)size + data_len;
+    char* request = malloc(*request_len + 1);
+    if (!request) return NULL;
+    snprintf(request, (size_t)size + 1, format, config->method, config->url_path, config->server_host,
+             agent, data_len ? "Content-Type: " : "", data_len ? type : "",
+             length_header, extra, *extra ? "\r\n" : "");
+    if (data_len) memcpy(request + size, config->data, data_len);
+    request[*request_len] = '\0';
     return request;
+}
+
+char* httpc_build_request(const httpc_config_t* config) {
+    size_t length;
+    return build_request(config, &length);
 }
 
 /**
@@ -870,39 +885,31 @@ static httpc_err_t httpc_single_request(httpc_client_t* client, char* resp_buf, 
     size_t total_read = 0;
 
     // 动态构建请求
-    char* req = client->config.request?(char*)client->config.request:httpc_build_request(&client->config);
+    size_t req_len;
+    char* req = build_request(&client->config, &req_len);
     if (!req) {
         fprintf(stderr, "Failed to build HTTP request\n");
         return HTTPC_ERR_PARAM;
     }
 
-    size_t req_len = strlen(req)+1;
     if (client->config.debug_level > 0)
-        printf("[DEBUG] http request sending, len=%d: \n%s\n", (int)req_len, req);
+        printf("[DEBUG] sending %zu bytes to %s\n", req_len, client->config.server_host);
 
-    // 发送请求
-    if (client->config.is_https) {
-        ret = 0;
-        while ((ret = mbedtls_ssl_write(&client->ssl, (const unsigned char*)req, req_len)) <= 0) {
-            if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
-                fprintf(stderr, u8"HTTPS 发送失败: %d\n", ret);
-                if (!client->config.request)
-                    free(req);
-                return HTTPC_ERR_WRITE;
-            }
-        }
-    } else {
-        ret = mbedtls_net_send(&client->net_fd, (const unsigned char*)req, req_len);
+    // A successful write may consume only part of the request. Never send its C terminator.
+    size_t sent = 0;
+    while (sent < req_len) {
+        const unsigned char* data = (const unsigned char*)req + sent;
+        ret = client->config.is_https
+            ? mbedtls_ssl_write(&client->ssl, data, req_len - sent)
+            : mbedtls_net_send(&client->net_fd, data, req_len - sent);
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
         if (ret <= 0) {
-            fprintf(stderr, u8"HTTP 发送失败: %d\n", ret);
-            if (!client->config.request)
-                free(req);
+            free(req);
             return HTTPC_ERR_WRITE;
         }
+        sent += (size_t)ret;
     }
-
-    if (!client->config.request)
-        free(req);
+    free(req);
 
     // 接收响应
     memset(resp_buf, 0, resp_buf_len);
@@ -1115,6 +1122,176 @@ const char* httpc_detect_language(const char* text) {
     return "en";
 }
 
+static int json_hex_value(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int json_hex_quad(const char* s, unsigned* value) {
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        int digit = json_hex_value((unsigned char)s[i]);
+        if (digit < 0) return 0;
+        v = (v << 4) | (unsigned)digit;
+    }
+    *value = v;
+    return 1;
+}
+
+static int append_utf8(unsigned cp, char* result, size_t result_len, size_t* used) {
+    unsigned char bytes[4];
+    size_t count;
+
+    if (cp == 0 || cp > 0x10FFFF) return 0;  // C string output cannot contain NUL.
+    if (cp <= 0x7F) {
+        bytes[0] = (unsigned char)cp;
+        count = 1;
+    } else if (cp <= 0x7FF) {
+        bytes[0] = (unsigned char)(0xC0 | (cp >> 6));
+        bytes[1] = (unsigned char)(0x80 | (cp & 0x3F));
+        count = 2;
+    } else if (cp <= 0xFFFF) {
+        bytes[0] = (unsigned char)(0xE0 | (cp >> 12));
+        bytes[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        bytes[2] = (unsigned char)(0x80 | (cp & 0x3F));
+        count = 3;
+    } else {
+        bytes[0] = (unsigned char)(0xF0 | (cp >> 18));
+        bytes[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+        bytes[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+        bytes[3] = (unsigned char)(0x80 | (cp & 0x3F));
+        count = 4;
+    }
+
+    if (*used + count >= result_len) return 0;
+    memcpy(result + *used, bytes, count);
+    *used += count;
+    return 1;
+}
+
+// Return the unescaped closing quote for a JSON string whose opening quote has
+// already been consumed. Escaped quotes and escaped backslashes are skipped as
+// pairs, so an embedded \" can never terminate the value early.
+static const char* json_string_end(const char* start) {
+    const unsigned char* p = (const unsigned char*)start;
+    while (*p) {
+        if (*p == '"') return (const char*)p;
+        if (*p < 0x20) return NULL;
+        if (*p == '\\') {
+            if (p[1] == '\0') return NULL;
+            p += 2;
+        } else {
+            p++;
+        }
+    }
+    return NULL;
+}
+
+int httpc_decode_unicode(const char* start, size_t len, char* result, size_t result_len) {
+    if (!start || !result || result_len == 0) return 0;
+
+    size_t i = 0;
+    size_t used = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)start[i];
+        if (c < 0x20) return 0;
+
+        if (c != '\\') {
+            if (used + 1 >= result_len) return 0;
+            result[used++] = (char)c;
+            i++;
+            continue;
+        }
+
+        if (i + 1 >= len) return 0;
+        switch (start[i + 1]) {
+            case '"': c = '"'; break;
+            case '\\': c = '\\'; break;
+            case '/': c = '/'; break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            case 'u': {
+                unsigned cp;
+                if (i + 5 >= len || !json_hex_quad(start + i + 2, &cp)) return 0;
+                size_t consumed = 6;
+
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    unsigned low;
+                    if (i + 11 >= len || start[i + 6] != '\\' || start[i + 7] != 'u' ||
+                        !json_hex_quad(start + i + 8, &low) || low < 0xDC00 || low > 0xDFFF) {
+                        return 0;
+                    }
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                    consumed = 12;
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    return 0;
+                }
+
+                if (!append_utf8(cp, result, result_len, &used)) return 0;
+                i += consumed;
+                continue;
+            }
+            default:
+                return 0;
+        }
+
+        if (used + 1 >= result_len) return 0;
+        result[used++] = (char)c;
+        i += 2;
+    }
+
+    result[used] = '\0';
+    return 1;
+}
+
+int httpc_parse_json_string(const char* opening_quote, const char** end_out,
+                            char* result, size_t result_len) {
+    if (!opening_quote || *opening_quote != '"' || !result || result_len == 0) return 0;
+
+    const char* start = opening_quote + 1;
+    const char* end = json_string_end(start);
+    if (!end || !httpc_decode_unicode(start, (size_t)(end - start), result, result_len)) return 0;
+
+    if (end_out) *end_out = end + 1;
+    return 1;
+}
+
+int httpc_extract_json_string(const char* json, const char* field_name,
+                              char* result, size_t result_len) {
+    if (!json || !field_name || !result || result_len == 0) return 0;
+
+    size_t field_len = strlen(field_name);
+    const char* p = json;
+    while (*p) {
+        if (*p != '"') {
+            p++;
+            continue;
+        }
+
+        const char* key_start = p + 1;
+        const char* key_end = json_string_end(key_start);
+        if (!key_end) return 0;
+
+        const char* after = key_end + 1;
+        while (*after && isspace((unsigned char)*after)) after++;
+        if ((size_t)(key_end - key_start) == field_len &&
+            memcmp(key_start, field_name, field_len) == 0 && *after == ':') {
+            after++;
+            while (*after && isspace((unsigned char)*after)) after++;
+            if (*after != '"') return 0;
+            return httpc_parse_json_string(after, NULL, result, result_len);
+        }
+
+        p = key_end + 1;
+    }
+    return 0;
+}
+
 /**
  * @brief 从JSON响应中提取translatedText字段
  * @param json_response JSON响应字符串
@@ -1123,89 +1300,29 @@ const char* httpc_detect_language(const char* text) {
 char* httpc_extract_translation(const char* json_response) {
     if (!json_response) return NULL;
 
-    // 查找 "translatedText":"..." 模式
-    const char* pattern = "\"translatedText\":\"";
-    char* start = strstr(json_response, pattern);
-    if (!start) return NULL;
-
-    start += strlen(pattern);
-
-    // 查找结束引号
-    char* end = strchr(start, '"');
-    if (!end) return NULL;
-
-    // 处理Unicode转义如 \u4f60\u597d
-    size_t len = end - start;
-    char* result = malloc(len + 1);
+    size_t capacity = strlen(json_response) + 1;
+    char* result = malloc(capacity);
     if (!result) return NULL;
-
-    // 复制并解码Unicode转义
-    httpc_decode_unicode(start, len, result, len + 1);
-
+    if (!httpc_extract_json_string(json_response, "translatedText", result, capacity)) {
+        free(result);
+        return NULL;
+    }
     return result;
 }
 
-// Extract pattern using string search - similar to re.search in Python
+// Extract pattern using string search - similar to re.search in Python. A quote
+// terminator skips escaped quotes instead of stopping at the first raw '"' byte.
 int httpc_extract_pattern(const char* content, const char* start_pattern, const char* end_pattern, char* result, size_t result_len) {
-    if (!content || !start_pattern || !end_pattern || !result) return 0;
+    if (!content || !start_pattern || !end_pattern || !result || result_len == 0) return 0;
 
     const char* start = strstr(content, start_pattern);
     if (!start) return 0;
 
     start += strlen(start_pattern);
-    const char* end = strstr(start, end_pattern);
+    const char* end = strcmp(end_pattern, "\"") == 0 ? json_string_end(start) : strstr(start, end_pattern);
     if (!end) return 0;
 
-    size_t len = end - start;
-    if (len > 0 && len < result_len) {
-        return httpc_decode_unicode(start, len, result, result_len);
-    }
-
-    return 0;
-}
-
-int httpc_decode_unicode(const char* start, size_t len, char* result, size_t result_len) {
-    // 复制并解码Unicode转义
-    size_t j = 0;
-    strncpy(result, start, len);
-    for (size_t i = 0; i < len; i++) {
-        if (i + 5 < len && start[i] == '\\' && start[i+1] == 'u') {
-            // Unicode转义处理
-            int unicode;
-            if (sscanf(start + i + 2, "%4x", &unicode) == 1) {
-                if (unicode >= 0x0000 && unicode <= 0x007F) {
-                    // ASCII字符（1字节）
-                    result[j++] = (char)unicode;
-                } else if (unicode >= 0x0080 && unicode <= 0x07FF) {
-                    // 2字节UTF-8
-                    result[j++] = 0xC0 | ((unicode >> 6) & 0x1F);
-                    result[j++] = 0x80 | (unicode & 0x3F);
-                } else if (unicode >= 0x0800 && unicode <= 0xFFFF) {
-                    // 3字节UTF-8（包括中文）
-                    result[j++] = 0xE0 | ((unicode >> 12) & 0x0F);
-                    result[j++] = 0x80 | ((unicode >> 6) & 0x3F);
-                    result[j++] = 0x80 | (unicode & 0x3F);
-                } else if (unicode >= 0x10000 && unicode <= 0x10FFFF) {
-                    // 4字节UTF-8（补充字符）
-                    result[j++] = 0xF0 | ((unicode >> 18) & 0x07);
-                    result[j++] = 0x80 | ((unicode >> 12) & 0x3F);
-                    result[j++] = 0x80 | ((unicode >> 6) & 0x3F);
-                    result[j++] = 0x80 | (unicode & 0x3F);
-                } else {
-                    // 不支持的Unicode的备用处理
-                    result[j++] = '?';
-                }
-                i += 5; // 跳过 \uXXXX
-            } else {
-                result[j++] = start[i];
-            }
-        } else {
-            result[j++] = start[i];
-        }
-    }
-    result[j] = '\0';
-
-    return 1;
+    return httpc_decode_unicode(start, (size_t)(end - start), result, result_len);
 }
 
 static int is_utf8(const char* str, size_t len) {

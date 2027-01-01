@@ -9,6 +9,147 @@
 
 #define strndup(str) str?strcpy((char*)malloc(strlen(str) + 1), str):NULL
 
+enum {
+    BING_TRANSLATE_AUTH_REJECTED = -1,
+    BING_TRANSLATE_FAILED = 0,
+    BING_TRANSLATE_OK = 1
+};
+
+static int is_bing_translation_failed(const char* result);
+
+// Bing dictionary lookup.
+// Returns: >0 on success, 0 on failure, -1 on unsupported language pair
+int translate_bing(const char* text, const char* source_lang, const char* target_lang, char* result, size_t result_len, int verbose, const char* proxy) {
+    if (!text || !result || result_len == 0) return 0;
+
+    if (!source_lang || !target_lang) {
+        fprintf(stderr, "[DEBUG] translate_bing: source_lang or target_lang is NULL\n");
+        return 0;
+    }
+
+    // Check if Bing supports this language pair (Bing dict only supports Chinese and English)
+    int is_zh_source = (strcmp(source_lang, "zh") == 0 || strcmp(source_lang, "zh-cn") == 0 || strcmp(source_lang, "zh-tw") == 0);
+    int is_zh_target = (strcmp(target_lang, "zh") == 0 || strcmp(target_lang, "zh-cn") == 0 || strcmp(target_lang, "zh-tw") == 0);
+    int is_en_source = (strcmp(source_lang, "en") == 0);
+    int is_en_target = (strcmp(target_lang, "en") == 0);
+
+    // Bing dict only supports Chinese <-> English
+    int is_supported = ((is_zh_source && is_en_target) || (is_en_source && is_zh_target));
+
+    if (!is_supported) {
+        return -1;  // Signal unsupported language pair
+    }
+
+    // URL encode text
+    char* encoded_text = httpc_url_encode(text);
+    if (!encoded_text) {
+        fprintf(stderr, "Failed to encode text\n");
+        return 0;
+    }
+
+    // Build request - use proper setlang parameter based on language direction
+    char url[2048];
+    if (is_zh_source && is_en_target) {
+        // Chinese to English
+        snprintf(url, sizeof(url), "/dict/search?q=%s&mkt=zh-CN&setlang=en", encoded_text);
+    } else {
+        // English to Chinese
+        snprintf(url, sizeof(url), "/dict/search?q=%s&mkt=zh-CN&setlang=zh", encoded_text);
+    }
+    free(encoded_text);
+
+    // Configure HTTP client
+    httpc_config_t config = {
+        .server_host = "cn.bing.com",
+        .server_port = "443",
+        .is_https = 1,
+        .ca_cert_path = "",
+        .debug_level = verbose ? 1 : 0,
+
+        // HTTP request (complete string)
+        .request = NULL,
+
+        // HTTP request components (not used when request is provided)
+        .method = "GET",
+        .url_path = url,
+        .content_type = NULL,
+        .user_agent = NULL,
+        .data = NULL,
+        .data_length = 0,
+        .extra_headers = NULL,
+
+        // Proxy configuration
+        .proxy = proxy
+    };
+
+    // Initialize client and send request
+    httpc_client_t* client = httpc_client_init(&config);
+    if (!client) {
+        fprintf(stderr, "Failed to initialize HTTP client\n");
+        return 0;
+    }
+
+    // Receive response
+    char response_buffer[16384];
+    size_t actual_read = 0;
+
+    httpc_err_t err = httpc_client_request(client, response_buffer, sizeof(response_buffer), &actual_read);
+    httpc_client_free(client);
+
+    if (err != HTTPC_SUCCESS) {
+        if (verbose) {
+            fprintf(stderr, "Bing request failed with error %d\n", err);
+        }
+        return 0;
+    }
+
+    if (verbose) {
+        printf("Bing Response:\n%s\n", response_buffer);
+    }
+
+    // Parse Bing response
+    const char* meta_start = strstr(response_buffer, "<meta name=\"description\" content=\"");
+    if (!meta_start) {
+        if (verbose) {
+            fprintf(stderr, "Bing parse failed: no meta description found\n");
+        }
+        return 0;
+    }
+
+    meta_start += strlen("<meta name=\"description\" content=\"");
+
+    const char* web_end = strstr(meta_start, "\" />");
+    if (!web_end) return 0;
+
+    size_t web_len = web_end - meta_start;
+    if (web_len >= result_len) return 0;
+    memcpy(result, meta_start, web_len);
+    result[web_len] = '\0';
+
+    if (verbose) {
+        printf("Extracted Bing result: %s\n", result);
+    }
+
+    return !is_bing_translation_failed(result);
+}
+
+// Helper function to check if Bing result indicates failed translation
+static int is_bing_translation_failed(const char* result) {
+    if (!result || strlen(result) == 0) return 1;
+
+    // Check for failed/placeholder responses
+    if (strstr(result, "search?q=") != NULL) return 1;
+
+    // Check for generic dictionary responses (no actual translation)
+    if (strcmp(result, "Dictionary") == 0) return 1;
+    if (strcmp(result, "词典") == 0) return 1;
+
+    // Check if result just repeats the input or is too short
+    if (strlen(result) < 3) return 1;
+
+    return 0;
+}
+
 // Case-insensitive string comparison helper
 static inline int str_equals_ignore_case(const char* s1, const char* s2) {
     if (!s1 || !s2) return 0;
@@ -55,8 +196,8 @@ static int bing_setup(const char* host, char* ig, char* iid, char* key, char* to
     // Configure HTTP client
     httpc_config_t config = {
         .server_host = host,
-        .server_port = "80",
-        .is_https = 0,
+        .server_port = "443",
+        .is_https = 1,
         .ca_cert_path = NULL,
         .debug_level = verbose ? 1 : 0,
         .request = NULL,
@@ -109,20 +250,7 @@ static int bing_setup(const char* host, char* ig, char* iid, char* key, char* to
             }
 
             if (iid_found) {
-                // Extract Token and Key - params_AbusePreventionHelper
-                if (verbose) {
-                    const char* params_pos = strstr(content, "params_AbusePreventionHelper");
-                    if (params_pos) {
-                        printf("[DEBUG] Found params_AbusePreventionHelper: %.120s\n", params_pos);
-                    } else {
-                        printf("[DEBUG] No params_AbusePreventionHelper found\n");
-                        // Debug: search for any "params" pattern
-                        const char* any_params = strstr(content, "params");
-                        if (any_params) {
-                            printf("[DEBUG] Found 'params': %.120s\n", any_params);
-                        }
-                    }
-                }
+                // Do not print authentication material in verbose mode.
                 char token_data[1024];
                 if (httpc_extract_pattern(content, "params_AbusePreventionHelper = ", ";", token_data, sizeof(token_data))) {
                     // Parse JSON array manually: [key,"token",timeout]
@@ -130,7 +258,7 @@ static int bing_setup(const char* host, char* ig, char* iid, char* key, char* to
                     if (key_start) {
                         key_start++;  // Skip opening bracket
                         char* key_end = strchr(key_start, ',');
-                        if (key_end) {
+                        if (key_end && key_end > key_start && key_end - key_start < 256) {
                             *key_end = '\0';
                             strcpy(key, key_start);
 
@@ -143,8 +271,7 @@ static int bing_setup(const char* host, char* ig, char* iid, char* key, char* to
                                     *token_end = '\0';
                                     strcpy(token, token_start);
                                     if (verbose) {
-                                        printf("[SETUP] Key: %s\n", key);
-                                        printf("[SETUP] Token: %s\n", token);
+                                        printf("[SETUP] Authentication parameters ready\n");
                                     }
                                     ret = 1;
                                 }
@@ -193,18 +320,14 @@ static int bing_translate(const char* host, const char* ig, const char* iid,
 
     // Callers chunk the input first, so the encoded body fits a fixed buffer.
     char post_data[4096];
-    snprintf(post_data, sizeof(post_data),
+    int body_len = snprintf(post_data, sizeof(post_data),
              "&text=%s&fromLang=%s&to=%s&token=%s&key=%s",
              encoded_text, from_lang, to_lang, encoded_token, encoded_key);
 
     free(encoded_text);
     free(encoded_token);
     free(encoded_key);
-
-    if (verbose) {
-        printf("[TRANSLATE] POST: %s\n", url);
-        printf("[TRANSLATE] Data: %.100s%s\n", post_data, strlen(post_data) > 100 ? "..." : "");
-    }
+    if (body_len < 0 || (size_t)body_len >= sizeof(post_data)) return 0;
 
     // Response holds HTTP headers plus Bing's verbose JSON, which overflows the
     // old 4096 cap even for a single chunk.
@@ -218,8 +341,8 @@ static int bing_translate(const char* host, const char* ig, const char* iid,
     // Configure HTTP client
     httpc_config_t config = {
         .server_host = host,
-        .server_port = "80",
-        .is_https = 0,
+        .server_port = "443",
+        .is_https = 1,
         .ca_cert_path = NULL,
         .debug_level = verbose ? 1 : 0,
         .request = NULL,
@@ -253,32 +376,20 @@ static int bing_translate(const char* host, const char* ig, const char* iid,
         }
 
         // Look for the JSON body after HTTP headers
-        char* json_start = strstr(content, "\r\n\r\n");
+        char* json_start = httpc_text_body(content);
         if (json_start) {
-            json_start += 4;  // Skip header separator
 
             // Check for error response first
             if (strstr(json_start, "\"statusCode\":205")) {
-                if (verbose) printf("[DEBUG] Authentication status: 205 (likely auth token issue)\n");
-                // Provide a fallback response for testing
-                strncpy(result, "Translation in progress - auth needs refinement", result_len - 1);
-                result[result_len - 1] = '\0';
-                ret = 1;
+                if (verbose) printf("[WARN] Bing rejected the authentication parameters (status 205)\n");
+                ret = BING_TRANSLATE_AUTH_REJECTED;
             } else {
-                // Parse normal JSON response - extract [0]["translations"][0]["text"]
-                char* start = strstr(json_start, "\"text\":\"");
-                if (start) {
-                    start += 8;  // Skip "text":"
-                    char* end = strchr(start, '"');
-                    if (end) {
-                        size_t len = end - start;
-                        if (len > 0 && len < result_len) {
-                            strncpy(result, start, len);
-                            result[len] = '\0';
-                            if (verbose) printf("[SUCCESS] Translation: %s\n", result);
-                            ret = 1;
-                        }
-                    }
+                // Parse [0]["translations"][0]["text"] with JSON escape awareness.
+                // A translated filename such as we\"ird must not terminate the
+                // value at its escaped quote.
+                if (httpc_extract_json_string(json_start, "text", result, result_len)) {
+                    if (verbose) printf("[SUCCESS] Translation: %s\n", result);
+                    ret = BING_TRANSLATE_OK;
                 }
 
                 if (!ret && verbose) {
@@ -326,7 +437,8 @@ static int bing_auth_ensure(int force, int verbose, const char* proxy) {
 // Main translation function - matching Python translator.translate()
 int translate_bing_long(const char* text, const char* source_lang, const char* target_lang,
                        char* result, size_t result_len, int verbose, const char* proxy) {
-    if (!text || !source_lang || !target_lang || !result) {
+    if (!text || !source_lang || !target_lang || !result ||
+        strlen(source_lang) >= 32 || strlen(target_lang) >= 32) {
         return 0;
     }
 
@@ -358,15 +470,22 @@ int translate_bing_long(const char* text, const char* source_lang, const char* t
     int ret = bing_translate("www.bing.com", s_ig, s_iid, s_key, s_token,
                        utf8_buf, from_lang, to_lang, result, result_len, verbose, proxy);
 
-    // A cached token may have expired; refresh once and retry. Freshly fetched
-    // auth is not retried - that failure is real (unsupported pair, network).
-    if (!ret && used_cache) {
-        if (verbose) printf("[DEBUG] Translate failed on cached auth, refreshing\n");
+    // Status 205 explicitly rejects the auth parameters, so refresh even when
+    // they were just fetched. For other failures, only refresh a cached set.
+    if (ret == BING_TRANSLATE_AUTH_REJECTED ||
+        (ret == BING_TRANSLATE_FAILED && used_cache)) {
+        if (verbose) {
+            printf("[DEBUG] Refreshing Bing authentication after %s\n",
+                   ret == BING_TRANSLATE_AUTH_REJECTED ? "status 205" : "cached-auth failure");
+        }
         if (!bing_auth_ensure(1, verbose, proxy)) {
             return 0;
         }
         ret = bing_translate("www.bing.com", s_ig, s_iid, s_key, s_token,
-                       utf8_buf, from_lang, to_lang, result, result_len, verbose, proxy);
+                        utf8_buf, from_lang, to_lang, result, result_len, verbose, proxy);
     }
-    return ret;
+
+    // Keep the public API boolean: an auth rejection must never be accepted as
+    // a successful translation by callers that test for a non-zero result.
+    return ret == BING_TRANSLATE_OK;
 }

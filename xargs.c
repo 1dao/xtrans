@@ -3,12 +3,7 @@
 #include <string.h>
 #include <ctype.h>
 
-typedef struct {
-    char short_opt;
-    char* long_opt;
-    char* default_value;
-    int is_flag;  // 1 = flag option (no value), 0 = option with value
-} xArgsCFG;
+#include "xargs.h"
 
 typedef struct HashNode {
     char* key;
@@ -17,13 +12,24 @@ typedef struct HashNode {
 } HashNode;
 
 #define HASH_SIZE 64
-#define strndup(str) str?strcpy((char*)malloc(strlen(str) + 1), str):NULL
+
+// Argument parsing has no partial-success mode. Never translate a truncated input.
+static void* checked_resize(void* buffer, size_t size) {
+    void* result = realloc(buffer, size);
+    if (!result) {
+        fprintf(stderr, "Cannot allocate memory for command-line arguments\n");
+        exit(EXIT_FAILURE);
+    }
+    return result;
+}
 
 static HashNode* hash_table[HASH_SIZE];
 static int hash_initialized = 0;
 static xArgsCFG* internal_configs = NULL;
 static int internal_count = 0;
-static char other_args[2048];
+static char* other_args = NULL;
+static size_t other_args_len = 0;
+static size_t other_args_capacity = 0;
 
 static void hash_init() {
     if (!hash_initialized) {
@@ -44,9 +50,9 @@ static void hash_set(const char* key, const char* value) {
     hash_init();
     unsigned int idx = hash(key);
 
-    HashNode* node = (HashNode*)malloc(sizeof(HashNode));
-    node->key = strndup(key);
-    node->value = strndup(value);
+    HashNode* node = checked_resize(NULL, sizeof(*node));
+    node->key = strcpy(checked_resize(NULL, strlen(key) + 1), key);
+    node->value = strcpy(checked_resize(NULL, strlen(value) + 1), value);
     node->next = hash_table[idx];
     hash_table[idx] = node;
 }
@@ -88,8 +94,29 @@ static void set_config_value(xArgsCFG* config, const char* value) {
 }
 
 static void add_to_other(const char* arg) {
-    if (other_args[0]) strcat(other_args, " ");
-    strcat(other_args, arg);
+    size_t arg_len = strlen(arg);
+    size_t separator_len = other_args_len ? 1 : 0;
+    if (arg_len > (size_t)-1 - other_args_len - separator_len - 1) {
+        fprintf(stderr, "Command line too long\n");
+        exit(EXIT_FAILURE);
+    }
+    size_t required = other_args_len + separator_len + arg_len + 1;
+    if (required > other_args_capacity) {
+        size_t capacity = other_args_capacity ? other_args_capacity : 256;
+        while (capacity < required) {
+            if (capacity > (size_t)-1 / 2) {
+                capacity = required;
+                break;
+            }
+            capacity *= 2;
+        }
+        other_args = checked_resize(other_args, capacity);
+        other_args_capacity = capacity;
+    }
+
+    if (separator_len) other_args[other_args_len++] = ' ';
+    memcpy(other_args + other_args_len, arg, arg_len + 1);
+    other_args_len += arg_len;
 }
 
 static int parse_arg(char* arg, int i, int argc, char* argv[], int is_long) {
@@ -109,26 +136,12 @@ static int parse_arg(char* arg, int i, int argc, char* argv[], int is_long) {
     }
 
     if (is_long) {
-        xArgsCFG* c = NULL;
-
-        for (int j = internal_count - 1; j >= 0; j--) {
-            char* long_opt = internal_configs[j].long_opt;
-            if (long_opt) {
-                size_t len = strlen(long_opt);
-                if (strncmp(name_start, long_opt, len) == 0) {
-                    char* value_start = name_start + len;
-                    if (*value_start) {
-                        set_config_value(&internal_configs[j], value_start);
-                        return 0;
-                    } else {
-                        c = &internal_configs[j];
-                        break;
-                    }
-                }
-            }
-        }
-
+        xArgsCFG* c = find_config(name_start);
         if (c) {
+            if (c->is_flag) {
+                set_config_value(c, "");
+                return 0;
+            }
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 set_config_value(c, argv[i + 1]);
                 return 1;
@@ -167,7 +180,10 @@ void xargs_init(xArgsCFG* configs, int count, int argc, char* argv[]) {
     hash_init();
     internal_configs = configs;
     internal_count = count;
-    other_args[0] = '\0';
+    free(other_args);
+    other_args = NULL;
+    other_args_len = 0;
+    other_args_capacity = 0;
 
     for (int i = 0; i < count; i++) {
         if (configs[i].short_opt && configs[i].default_value) {
@@ -181,11 +197,16 @@ void xargs_init(xArgsCFG* configs, int count, int argc, char* argv[]) {
     }
 
     int used = 0;
+    int positional = 0;
     for (int i = 1; i < argc; i += 1 + used) {
         used = 0;
         char* arg = argv[i];
 
-        if (strncmp(arg, "--", 2) == 0) {
+        if (positional) {
+            add_to_other(arg);
+        } else if (strcmp(arg, "--") == 0) {
+            positional = 1;
+        } else if (strncmp(arg, "--", 2) == 0) {
             used = parse_arg(arg, i, argc, argv, 1);
         } else if (arg[0] == '-' && arg[1]) {
             used = parse_arg(arg, i, argc, argv, 0);
@@ -193,8 +214,6 @@ void xargs_init(xArgsCFG* configs, int count, int argc, char* argv[]) {
             add_to_other(arg);
         }
     }
-
-    hash_set("_other_", other_args);
 }
 
 static inline const char* xargs_get_raw(const char* key) {
@@ -218,63 +237,14 @@ static inline const char* xargs_get_raw(const char* key) {
 }
 
 const char* xargs_get_other() {
-    return hash_get("_other_");
-}
-
-static inline const char* xargs_search(const char* key) {
-    const char* other = hash_get("_other_");
-    if (!other) return NULL;
-
-    char* pos = strstr(other, key);
-    if (!pos) return NULL;
-
-    char* after_key = pos + strlen(key);
-
-    if (*after_key == '=') {
-        char* value_start = after_key + 1;
-        while (*value_start == ' ') value_start++;
-
-        char* space = strchr(value_start, ' ');
-        if (space) {
-            size_t len = space - value_start;
-            char* result = (char*)malloc(len + 1);
-            strncpy(result, value_start, len);
-            result[len] = '\0';
-            return result;
-        } else {
-            return strndup(value_start);
-        }
-    }
-
-    while (*after_key == ' ') after_key++;
-
-    char* space = strchr(after_key, ' ');
-    if (space) {
-        size_t len = space - after_key;
-        char* result = (char*)malloc(len + 1);
-        strncpy(result, after_key, len);
-        result[len] = '\0';
-        return result;
-    } else {
-        return strndup(after_key);
-    }
+    return other_args ? other_args : "";
 }
 
 const char* xargs_get(const char* key) {
-    if (key == NULL || strlen(key)==0) return NULL;
-
+    if (!key || !*key) return NULL;
     const char* val = xargs_get_raw(key);
-    if (val) return val;
-    if (strlen(key) == 1) {
-        for (int i = 0; i < internal_count; i++) {
-            if (internal_configs[i].short_opt==*key) {
-                return NULL;
-            }
-        }
-    }
-
-    val = xargs_search(key);
-    return val ? val : getenv(key);
+    // Positional input is arbitrary text, never a source of options or proxy settings.
+    return val || find_config(key) ? val : getenv(key);
 }
 
 void xargs_cleanup() {
@@ -289,6 +259,12 @@ void xargs_cleanup() {
         }
         hash_table[i] = NULL;
     }
+    free(other_args);
+    other_args = NULL;
+    other_args_len = 0;
+    other_args_capacity = 0;
+    internal_configs = NULL;
+    internal_count = 0;
     hash_initialized = 0;
 }
 

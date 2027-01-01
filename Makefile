@@ -50,14 +50,14 @@ INCLUDES = -I. -Imbedtls/include
 # 目录配置
 OBJ_DIR = .obj
 TARGET = xtrans$(EXE_EXT)
+CHECK_TARGET = $(OBJ_DIR)/check/test_core$(EXE_EXT)
 MBEDTLS_LIB_DIR = mbedtls/library
 
-# 明确指定主程序源文件，排除xtrans_inter.c（它是独立的交互式版本，包含重复的main函数）
-# MAIN_SRC = $(wildcard *.c)  # 当前目录所有.c（xtrans.c、xhttpc.c）
-# xtrans_deepl.c   xtrans_yandex.c
+# 主程序源文件，与 build.bat 保持一致
 MAIN_SRC = \
     xargs.c \
     xhttpc.c \
+    xtrans_text.c \
     xtrans.c \
     xtrans_bing.c \
     xtrans_google.c 
@@ -119,6 +119,16 @@ endif
 # 默认目标（Tiny版）
 all: $(TARGET)
 	@echo "Build completed: $(TARGET) ($(BUILD_TYPE) mode) for $(PLATFORM)"
+
+build: all
+
+check:
+	@mkdir -p $(dir $(CHECK_TARGET))
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $(INCLUDES) \
+		tests/test_core.c xhttpc.c xtrans_text.c xargs.c xtrans_google.c \
+		-Wl,--gc-sections -o $(CHECK_TARGET) $(LIBS)
+	@$(CHECK_TARGET)
+	@rm -rf $(OBJ_DIR)/check
 
 # 调试版目标
 debug:
@@ -197,4 +207,4 @@ ifeq ($(PLATFORM),MINGW64)
 	@echo "  Debug:    包含调试信息，无优化"
 endif
 
-.PHONY: all debug release tiny clean rebuild help
+.PHONY: all build check debug release tiny clean rebuild help

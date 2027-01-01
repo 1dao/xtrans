@@ -105,6 +105,10 @@ httpc_err_t httpc_client_request(httpc_client_t* client,
  */
 httpc_err_t httpc_parse_response(const char* response_data, httpc_response_t* response);
 
+// Return the complete text body in a NUL-terminated HTTP response. Decodes
+// chunked transfer framing in place. Returns NULL for incomplete responses.
+char* httpc_text_body(char* response);
+
 /**
  * @brief 释放 HTTP 客户端资源
  * @param client 客户端上下文
@@ -144,6 +148,28 @@ const char* httpc_detect_language(const char* text);
 int httpc_extract_pattern(const char* content, const char* start_pattern, const char* end_pattern, char* result, size_t result_len);
 
 /**
+ * @brief Parse and decode one JSON string beginning at its opening quote.
+ * @param opening_quote Pointer to the opening double quote
+ * @param end_out Optional pointer receiving the byte after the closing quote
+ * @param result Output buffer for decoded UTF-8 text
+ * @param result_len Output buffer length
+ * @return 1 on success, 0 on malformed JSON or insufficient output space
+ */
+int httpc_parse_json_string(const char* opening_quote, const char** end_out,
+                            char* result, size_t result_len);
+
+/**
+ * @brief Find a named JSON string field and decode its value as UTF-8.
+ * @param json JSON document or object text
+ * @param field_name Unquoted field name, for example "text"
+ * @param result Output buffer for decoded UTF-8 text
+ * @param result_len Output buffer length
+ * @return 1 on success, 0 if the field is absent, malformed, or too large
+ */
+int httpc_extract_json_string(const char* json, const char* field_name,
+                              char* result, size_t result_len);
+
+/**
  * @brief 统一将 GBK/UTF-8 字符串转为 UTF-8（对外接口）
  * @param input_str 输入字符串（GBK/UTF-8）
  * @param output_buf 输出 UTF-8 缓冲区
@@ -153,12 +179,12 @@ int httpc_extract_pattern(const char* content, const char* start_pattern, const 
 int httpc_any_to_utf8(const char* input_str, char* output_buf, size_t buf_len);
 
 /**
- * @brief 将 UTF-8 编码的 Unicode 字符串解码为 UTF-8（对外接口）
+ * @brief Decode JSON string contents, including escapes and Unicode, to UTF-8
  * @param start 起始位置
  * @param len 长度
  * @param result 结果缓冲区
  * @param result_len 结果缓冲区长度
- * @return 成功: 转换后长度, 失败: -1
+ * @return 1 on success, 0 on malformed input or insufficient output space
  */
 int httpc_decode_unicode(const char* start, size_t len, char* result, size_t result_len);
 

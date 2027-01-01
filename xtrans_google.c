@@ -6,7 +6,15 @@
 #include <math.h>
 #include "xhttpc.h"
 #include "xtrans_google.h"
-#define strndup(str, n) str?strncpy((char*)malloc(n + 1), str, n):NULL
+
+static char* duplicate_string(const char* text) {
+    if (!text) return NULL;
+    size_t len = strlen(text);
+    char* copy = (char*)malloc(len + 1);
+    if (!copy) return NULL;
+    memcpy(copy, text, len + 1);
+    return copy;
+}
 
 // Google Translate result structure
 typedef struct {
@@ -81,7 +89,7 @@ static char* gen_tk(const char* text) {
     for (int i = 0; i < tk_cache_size; i++) {
         if (tk_cache[i].text && strcmp(tk_cache[i].text, text) == 0 &&
             (time(NULL) - tk_cache[i].timestamp) < 3600) { // Cache for 1 hour
-            return strndup(tk_cache[i].tk, strlen(tk_cache[i].tk));
+            return duplicate_string(tk_cache[i].tk);
         }
     }
 
@@ -132,8 +140,8 @@ static char* gen_tk(const char* text) {
 
     // Cache result
     if (tk_cache_size < MAX_TK_CACHE) {
-        tk_cache[tk_cache_size].text = strndup(text, strlen(text));
-        tk_cache[tk_cache_size].tk = strndup(tk, strlen(tk));
+        tk_cache[tk_cache_size].text = duplicate_string(text);
+        tk_cache[tk_cache_size].tk = duplicate_string(tk);
         tk_cache[tk_cache_size].timestamp = now;
         tk_cache_size++;
     }
@@ -199,96 +207,86 @@ static char* build_google_url(const char* text, const char* source_lang,
         return NULL;
     }
 
-    const char* qc = "qca"; // Use default quality check
-
-    char* url = malloc(1024);
-    if (!url) {
-        free(tk);
-        free(encoded_text);
-        return NULL;
+    // Request only translations. The query can expand to 3 bytes per input byte.
+    const char* format = "https://translate.googleapis.com/translate_a/single"
+                         "?client=gtx&ie=UTF-8&oe=UTF-8&dt=t"
+                         "&sl=%s&tl=%s&hl=%s&tk=%s&q=%s";
+    const char* from = source_lang ? source_lang : "auto";
+    const char* locale = hl ? hl : "en";
+    int length = snprintf(NULL, 0, format, from, target_lang, locale, tk, encoded_text);
+    char* url = length > 0 ? malloc((size_t)length + 1) : NULL;
+    if (url) {
+        snprintf(url, (size_t)length + 1, format, from, target_lang, locale, tk, encoded_text);
     }
-
-    snprintf(url, 1024,
-             "https://translate.googleapis.com/translate_a/single"
-             "?client=gtx"
-             "&ie=UTF-8&oe=UTF-8"
-             "&dt=bd&dt=ex&dt=ld&dt=md&dt=rw&dt=rm&dt=ss&dt=t&dt=at&dt=gt"
-             "&dt=%s"
-             "&sl=%s&tl=%s&hl=%s"
-             "&tk=%s"
-             "&q=%s",
-             qc, source_lang ? source_lang : "auto", target_lang, hl ? hl : "en",
-             tk, encoded_text);
-
     free(tk);
     free(encoded_text);
     return url;
 }
 
-// Parse Google Translate JSON response
+// Only data[0][i][0] holds translated text. Nested arrays contain metadata.
+char* google_extract_translation(const char* json) {
+    if (!json) return NULL;
+    const char* p = json;
+    size_t capacity = strlen(json) + 1;
+    char* text = malloc(capacity);
+    if (!text) return NULL;
+    size_t used = 0;
+    for (int i = 0; i < 2; i++) {
+        p += strspn(p, " \r\n\t");
+        if (*p++ != '[') goto invalid;
+    }
+
+    for (;;) {
+        p += strspn(p, " \r\n\t");
+        if (*p++ != '[') goto invalid;
+        p += strspn(p, " \r\n\t");
+        if (*p == '"') {
+            if (!httpc_parse_json_string(p, &p, text + used, capacity - used)) goto invalid;
+            used += strlen(text + used);
+        } else if (strncmp(p, "null", 4) == 0) {
+            p += 4;  // Pronunciation-only row.
+        } else {
+            goto invalid;
+        }
+
+        p += strspn(p, " \r\n\t");
+        if (*p != ',' && *p != ']') goto invalid;
+        int depth = 1;
+        while (depth) {
+            if (!*p) goto invalid;
+            if (*p == '"') {
+                // Use the unused tail as scratch to skip escaped strings safely.
+                if (!httpc_parse_json_string(p, &p, text + used, capacity - used)) goto invalid;
+                continue;
+            }
+            if (*p == '[') depth++;
+            if (*p == ']') depth--;
+            p++;
+        }
+        p += strspn(p, " \r\n\t");
+        if (*p == ']') break;
+        if (*p++ != ',') goto invalid;
+    }
+    p++;
+    p += strspn(p, " \r\n\t");
+    if (!used || (*p != ',' && *p != ']')) goto invalid;
+    text[used] = '\0';
+    return text;
+
+invalid:
+    free(text);
+    return NULL;
+}
+
 static google_result_t parse_google_response(const char* json_response) {
     google_result_t result = {0};
-
-    if (!json_response || strlen(json_response) == 0) {
-        result.error = strndup("Empty response", 10);
-        return result;
-    }
-
-    // Check if response starts with '[' (JSON array)
-    if (json_response[0] != '[') {
-        result.error = strndup("Invalid response format", 20);
-        return result;
-    }
-
-    // Extract main translations from data[0][0][0]
-    char* translation = malloc(2048);
-    if (!translation) {
-        result.error = strndup("Memory allocation failed", 22);
-        return result;
-    }
-    translation[0] = '\0';
-
-    // Simple pattern matching approach
-    // Look for pattern: [[["translation","original",...]
-    const char* ptr = json_response;
-    int found_translation = 0;
-
-    // Find pattern [[[" (three brackets and opening quote)
-    char* pattern_start = strstr(json_response, "[[[\"");
-    if (!pattern_start) {
-        result.error = strndup("Cannot find translation pattern", 28);
-        free(translation);
-        return result;
-    }
-
-    ptr = pattern_start + 4; // Skip "[[[\""
-
-    // Extract translation until closing quote
-    const char* text_start = ptr;
-    while (*ptr && (*ptr != '"' || (ptr > text_start && *(ptr-1) == '\\'))) {
-        ptr++;
-    }
-
-    if (*ptr == '"') {
-        size_t len = ptr - text_start;
-        if (len > 0 && len < 1000) { // Sanity check
-            strncpy(translation, text_start, len);
-            translation[len] = '\0';
-            found_translation = 1;
-        }
-    }
-
-    if (found_translation && strlen(translation) > 0) {
-        result.translation = translation;
+    result.translation = google_extract_translation(json_response);
+    if (result.translation) {
         result.success = 1;
-
-        // Default language detection - assume source based on content or use "unknown"
-        result.detected_language = strndup("unknown", 7);
+        result.detected_language = duplicate_string("unknown");
     } else {
-        free(translation);
-        result.error = strndup("No translation found", 16);
+        result.error = duplicate_string("Missing or incomplete Google translation");
     }
-
     return result;
 }
 
@@ -298,19 +296,19 @@ static google_result_t translate_google_imp(const char* text, const char* source
     google_result_t result = {0};
 
     if (!text || strlen(text) == 0) {
-        result.error = strndup("Empty text", 10);
+        result.error = duplicate_string("Empty text");
         return result;
     }
 
     if (!target_lang) {
-        result.error = strndup("Target language is required", 25);
+        result.error = duplicate_string("Target language is required");
         return result;
     }
 
     // Build request URL
     char* url = build_google_url(text, source_lang, target_lang, "en");
     if (!url) {
-        result.error = strndup("Failed to build request URL", 26);
+        result.error = duplicate_string("Failed to build request URL");
         return result;
     }
 
@@ -340,13 +338,12 @@ static google_result_t translate_google_imp(const char* text, const char* source
     // Initialize client and send request
     httpc_client_t* client = httpc_client_init(&config);
     if (!client) {
-        result.error = strndup("Failed to initialize HTTP client", 30);
+        result.error = duplicate_string("Failed to initialize HTTP client");
         free(url);
         return result;
     }
 
-    char response[8192] = {0};
-    httpc_response_t resp_info = {0};
+    char response[32768] = {0};
     size_t actual_read = 0;
 
     httpc_err_t err = httpc_client_request(client, response, sizeof(response), &actual_read);
@@ -359,19 +356,10 @@ static google_result_t translate_google_imp(const char* text, const char* source
         return result;
     }
 
-    // Parse response to extract content
-    err = httpc_parse_response(response, &resp_info);
-    const char* raw_content = resp_info.content_start ? resp_info.content_start : response;
-
-    // Skip any content length prefix (like "192\n")
-    const char* json_content = raw_content;
-    if (isdigit(raw_content[0])) {
-        while (*json_content && *json_content != '\n') {
-            json_content++;
-        }
-        if (*json_content == '\n') {
-            json_content++;
-        }
+    const char* json_content = httpc_text_body(response);
+    if (!json_content) {
+        result.error = duplicate_string("Incomplete HTTP response");
+        return result;
     }
 
     // Parse response
@@ -382,7 +370,7 @@ static google_result_t translate_google_imp(const char* text, const char* source
 
     if (verbose && result.success) {
         // Add original text to result
-        result.original = strndup(text, strlen(text));
+        result.original = duplicate_string(text);
         printf("[DEBUG] Parsed translation: '%s'\n", result.translation);
     }
 
@@ -408,7 +396,7 @@ char* google_detect_language(const char* text) {
     char* detected = NULL;
 
     if (result.success && result.detected_language) {
-        detected = strndup(result.detected_language, strlen(result.detected_language));
+        detected = duplicate_string(result.detected_language);
     }
 
     free_google_result(&result);
@@ -436,7 +424,7 @@ char* translate_google(const char* text, const char* source, const char* target,
     char* translation = NULL;
 
     if (result.success && result.translation) {
-        translation = strndup(result.translation, strlen(result.translation));
+        translation = duplicate_string(result.translation);
     } else if (result.error) {
         fprintf(stderr, "Google translation error: %s\n", result.error);
     }
